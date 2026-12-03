@@ -768,6 +768,7 @@ async fn only_exact_human_accepted_host_evidence_satisfies_a_blocked_verifier() 
                 result_path: state.path().join("verify.json"),
                 schema: "verify-report".into(),
                 structured_valid: true,
+                summary_repair: None,
                 structured: Some(
                     serde_json::to_value(VerifyReport {
                         status,

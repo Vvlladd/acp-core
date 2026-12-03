@@ -157,6 +157,7 @@ impl Core {
             ));
         }
         validate_selection(&selection)?;
+        self.check_provider_admission(&execution)?;
         if let Some(authorized) = &execution.authorized_audit_selection {
             if authorized != &selection {
                 return Err(invalid("audit input differs from the human's recorded selection; start a new task to change it"));

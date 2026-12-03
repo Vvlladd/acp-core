@@ -1011,17 +1011,46 @@ async fn a_builder_that_changed_nothing_is_invalid_output_not_success() {
 }
 
 #[tokio::test]
+async fn conflicting_summary_evidence_stops_before_acceptance_and_preserves_the_draft() {
+    let fx = Fixture::new();
+    let mut reg = fx.registry();
+    let (mut sup, mut sig) = supervisor();
+    let pre_sha = head_sha(fx.worktree()).await;
+    let spawned = fx.spawn("pass", &[]).await;
+    let mut ctx = fx.ctx(Duration::from_secs(60), &pre_sha);
+    ctx.adapter = Arc::new(ForcedResultAdapter(RawResult {
+        ok: true,
+        structured: Some(serde_json::json!({
+            "status": "succeeded", "filesChanged": ["src/adder.ts"], "summary": "x".repeat(4_001)
+        })),
+        session_id: Some("forced-session".into()),
+        ..RawResult::default()
+    }));
+    let original = fx.attempt_dir.join("result.original.json");
+    std::fs::write(&original, "different").unwrap();
+    sup.adopt(spawned, ctx, &mut reg);
+    let attempt = tick_until_finished(&mut sup, &mut sig, &mut reg, &fx.attempt).await;
+    assert_eq!(attempt.status, AttemptStatus::Escalate);
+    assert_eq!(attempt.error.unwrap().code, ErrorCode::WorkspaceError);
+    assert!(attempt.summary_repair.is_none());
+    assert_ne!(attempt.structured_valid, Some(true));
+    assert!(diff_frozen(&reg, &fx.run).is_none());
+    assert!(fx.worktree().join("src/adder.ts").is_file());
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "different");
+}
+
+#[tokio::test]
 async fn fake_provider_results_get_distinct_sanitized_schema_diagnostics() {
     let secret = "sensitive-worker-output";
     let cases = [
         (
-            "summary overflow",
+            "summary overflow plus malformed filesChanged",
             RawResult {
                 ok: true,
                 text: Some(secret.into()),
                 structured: Some(serde_json::json!({
                     "status": "succeeded",
-                    "filesChanged": ["src/adder.ts"],
+                    "filesChanged": [42],
                     "summary": format!("{secret}{}", "x".repeat(4_001))
                 })),
                 session_id: Some("forced-session".into()),

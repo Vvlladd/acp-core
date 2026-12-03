@@ -245,6 +245,7 @@ pub struct MessagePart {
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
+    ExternallyClosed,
     Running,
     Completed,
     AwaitingGate,
@@ -664,6 +665,12 @@ pub struct RunExecution {
 #[serde(rename_all = "camelCase")]
 pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_delivery: Option<super::delivery::Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_parent_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<RunExecution>,
@@ -766,6 +773,15 @@ pub struct AgentHandle {
     pub created_at: String,
 }
 
+/// Daemon-authored provenance for an otherwise valid result with a shortened summary.
+/// The digest identifies the full structured document beside the attempt's result file.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryRepair {
+    pub original_chars: u64,
+    pub original_sha256: String,
+}
+
 /// One spawn of a provider CLI: its process identity, its accounting and its parsed result.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -794,6 +810,8 @@ pub struct Attempt {
     pub spawn_budget_usd: f64,
     pub result_path: Option<PathBuf>,
     pub structured_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_repair: Option<SummaryRepair>,
     pub structured: Option<Value>,
     pub violations: Vec<PolicyViolation>,
     pub diff_path: Option<PathBuf>,
@@ -1420,6 +1438,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "verification.external.prepared",
     "worker.message",
     "run.lead_authorized",
+    "delivery.updated",
 ];
 
 /// The exact work whose admission was refused by a finite run cap.  Keeping this in the log is
@@ -1553,6 +1572,11 @@ pub enum EventPayload {
     },
     #[serde(rename = "run.lead_authorized")]
     RunLeadAuthorized,
+    #[serde(rename = "delivery.updated")]
+    HostDeliveryUpdated {
+        summary: Box<super::delivery::Summary>,
+        evidence: Option<Box<super::delivery::Evidence>>,
+    },
     #[serde(rename = "loop.state")]
     LoopStateChanged {
         state: LoopState,
@@ -1646,6 +1670,8 @@ pub enum EventPayload {
         result_path: PathBuf,
         schema: String,
         structured_valid: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_repair: Option<SummaryRepair>,
         structured: Option<Value>,
     },
     #[serde(rename = "attempt.cancel_requested")]
@@ -1870,6 +1896,7 @@ mod tests {
     fn kind_tag(p: &EventPayload) -> &'static str {
         match p {
             EventPayload::RunRecovered { .. } => "run.recovered",
+            EventPayload::HostDeliveryUpdated { .. } => "delivery.updated",
             EventPayload::RunLeadAuthorized => "run.lead_authorized",
             EventPayload::AuditPrepared { .. } => "audit.prepared",
             EventPayload::AuditChecked { .. } => "audit.checked",
@@ -2011,6 +2038,7 @@ mod tests {
                 result_path: PathBuf::from("/state/attempts/x/result.txt"),
                 schema: "build-result".into(),
                 structured_valid: true,
+                summary_repair: None,
                 structured: Some(serde_json::json!({ "status": "succeeded" })),
             },
             EventPayload::AttemptCancelRequested {
@@ -2191,6 +2219,7 @@ mod tests {
             EventPayload::WorkerMessage { agent_id: agent, attempt_id: attempt, sender: Origin::Lead,
                 followup: false, text: "Build the task".into(), truncated: false },
             EventPayload::RunLeadAuthorized,
+            serde_json::from_str(r#"{"kind": "delivery.updated", "summary": {"disposition": "recorded", "deliveredSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "checksPassed": false, "remaining": ["review"], "target": {"repoRoot": "/repo", "runId": "11111111-1111-4111-8111-111111111111", "expectedSeq": 39, "lineageId": null, "builderAttemptId": null, "diffHash": null, "worktree": null}, "draft": null, "evidenceHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "recordedBy": "cli", "closedBy": null}, "evidence": null}"#).unwrap(),
         ]
     }
 
@@ -2246,8 +2275,8 @@ mod tests {
         assert_eq!(EVENT_KINDS[35], "run.recovered");
         assert_eq!(EVENT_KINDS[36], "verification.external.prepared");
         assert_eq!(EVENT_KINDS[37], "worker.message");
-        assert_eq!(EVENT_KINDS.last(), Some(&"run.lead_authorized"));
-        assert_eq!(EVENT_KINDS.len(), 39);
+        assert_eq!(EVENT_KINDS.last(), Some(&"delivery.updated"));
+        assert_eq!(EVENT_KINDS.len(), 40);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! * `ACP_FAKE_SCENARIO` — one of the 12 scenario names (default `pass`)
 //! * `ACP_FAKE_RECORD` — file that receives one `{argv, cwd, envSubset, invocation}` JSON line per call
 //! * `ACP_FAKE_STATE` — JSON file holding the invocation counter, keyed `"claude:<scenario>"`
+//! * `ACP_FAKE_LONG_SUMMARY` — use a 4,800-character final summary for `builder` or `verifier`
 //! * `ACP_FAKE_DELAY_MS` — pause between emitted lines (default 0)
 //! * `ACP_FAKE_WAIT_FILE` — for `lead_messages` and verifier invocations, pause after
 //!   `system/init` until this file exists (the deterministic daemon-restart barrier)
@@ -277,10 +278,13 @@ fn main() {
                 2,
             );
         }
-        let lines: Vec<String> = transcript(&verify_scenario, invocation)
+        let mut lines: Vec<String> = transcript(&verify_scenario, invocation)
             .iter()
             .map(|line| substitute_diff_hash(line, &hash))
             .collect();
+        if env::var("ACP_FAKE_LONG_SUMMARY").as_deref() == Ok("verifier") {
+            lengthen_summary(&mut lines);
+        }
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         // `ACP_FAKE_WAIT_FILE` is the deterministic daemon-restart barrier, exactly as for
         // `lead_messages`: the session announces itself, then nothing else lands until the test
@@ -354,7 +358,12 @@ fn main() {
                 None
             };
             let transcript = transcript(&scenario, invocation);
-            if scenario == "lead_messages" {
+            if scenario == "pass" && env::var("ACP_FAKE_LONG_SUMMARY").as_deref() == Ok("builder") {
+                let mut lines: Vec<_> = transcript.iter().map(|line| line.to_string()).collect();
+                lengthen_summary(&mut lines);
+                let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+                stream(&lines, delay_ms, split);
+            } else if scenario == "lead_messages" {
                 stream_lead_messages(&transcript, delay_ms);
             } else if matches!(
                 scenario.as_str(),
@@ -382,6 +391,14 @@ fn main() {
             process::exit(0);
         }
     }
+}
+
+fn lengthen_summary(lines: &mut [String]) {
+    let last = lines.last_mut().expect("fixture has a final result");
+    let mut result: Value = serde_json::from_str(last).expect("fixture JSON");
+    result["structured_output"]["summary"] = json!("試".repeat(4_800));
+    result["result"] = Value::String(result["structured_output"].to_string());
+    *last = result.to_string();
 }
 
 /// Appends one `{argv, cwd, envSubset, invocation}` line to `$ACP_FAKE_RECORD`. The fresh/resume

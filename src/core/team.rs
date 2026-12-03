@@ -102,7 +102,7 @@ impl fmt::Display for Effort {
 ///
 /// `deny_unknown_fields` because an assignment is small and fully specified: a key we do not know
 /// here is a mistake worth reporting, not a field from the future to carry along.
-#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Hash, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Assignment {
     pub provider: ProviderName,
@@ -866,7 +866,7 @@ fn io_at(path: &Path, err: &io::Error) -> TeamError {
 
 /// The wire spelling of a role name, and the key it has in `team.json`. Exhaustive, so a new role
 /// cannot be added without deciding how it is named here.
-fn role_key(role: RoleName) -> &'static str {
+pub(super) fn role_key(role: RoleName) -> &'static str {
     match role {
         RoleName::Lead => "lead",
         RoleName::Builder => "builder",

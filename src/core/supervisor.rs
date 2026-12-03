@@ -18,6 +18,8 @@
 //! **Must NOT know**: which provider it runs, git, gates, strikes (design). Everything
 //! provider-shaped in here is read out of the [`SpawnPlan`] an adapter built.
 
+mod summary;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
@@ -2839,7 +2841,22 @@ async fn finalize_prepare(
     // Free text (the lead's contract) is validated against nothing and carries no structured
     // artifact into the log: a fenced JSON block in a reply is prose, not a deliverable.
     let free_text = run.ctx.schema_name == SchemaName::FreeText;
-    let validation_error = (!free_text).then(|| output_validation_error(&run.ctx.schema, &raw));
+    let mut validation_error = (!free_text).then(|| output_validation_error(&run.ctx.schema, &raw));
+    let mut summary_repair = None;
+    let mut repair_failed = false;
+    if matches!(validation_error, Some(Err(_))) {
+        match summary::repair(&run.ctx.dir, run.ctx.schema_name, &run.ctx.schema, &mut raw).await {
+            Ok(Some(record)) => {
+                summary_repair = Some(record);
+                validation_error = Some(Ok(()));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(%attempt_id, %err, "could not preserve the complete worker result");
+                repair_failed = true;
+            }
+        }
+    }
     let structured_valid = validation_error.as_ref().is_some_and(Result::is_ok);
     // Only an independently schema-validated role result can request a pause. It never grants
     // access, and a lookalike in free text or invalid JSON has no authority.
@@ -2887,14 +2904,19 @@ async fn finalize_prepare(
     // structured output is explicitly accepted for this one closed role only.
     let output_accepted = run.ctx.role == RoleName::Lead || structured_valid;
 
-    if raw.text.is_some() || raw.structured.is_some() {
-        let result_path = write_result(&run.ctx.dir, &raw, structured_valid).await;
+    if !repair_failed && (raw.text.is_some() || raw.structured.is_some()) {
+        let result_path = if summary_repair.is_some() {
+            run.ctx.dir.join(RESULT_TEXT_FILE)
+        } else {
+            write_result(&run.ctx.dir, &raw, structured_valid).await
+        };
         events.push(EventPayload::AttemptResult {
             attempt_id,
             src_line: run.src_line,
             result_path,
             schema: schema_key(run.ctx.schema_name).to_string(),
             structured_valid,
+            summary_repair,
             structured: if free_text {
                 None
             } else {
@@ -2911,6 +2933,18 @@ async fn finalize_prepare(
         output_accepted,
         validation_message.as_deref(),
     );
+
+    // An incomplete or over-budget evidence copy needs a person. Do not strike the
+    // lineage or launch another implementation attempt to repair a storage problem.
+    if repair_failed && !matches!(status, AttemptStatus::Cancelled | AttemptStatus::Lost) {
+        status = AttemptStatus::Escalate;
+        if error.as_ref().is_none_or(|e| e.code == ErrorCode::SchemaInvalid) {
+            error = Some(AttemptError {
+                code: ErrorCode::WorkspaceError,
+                message: "Could not preserve the complete oversized result within the repair limits. Inspect the retained draft and original provider output.".into(),
+            });
+        }
+    }
 
     // A schema-valid task failure is distinct from claiming success with no changes. Freeze
     // even its empty draft so workspace enforcement and exact evidence remain intact.
@@ -3491,6 +3525,7 @@ fn attempt_record(
         spawn_budget_usd: ctx.spawn_budget_usd,
         result_path: None,
         structured_valid: None,
+        summary_repair: None,
         structured: None,
         violations: Vec::new(),
         diff_path: None,
@@ -3832,6 +3867,7 @@ mod tests {
                     result_path: dir.join("result.txt"),
                     schema: "build-result".into(),
                     structured_valid: true,
+                    summary_repair: None,
                     structured: None,
                 },
                 violation(

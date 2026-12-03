@@ -223,6 +223,7 @@ fn appended_events_project_the_hand_computed_run() {
     assert_eq!(created.base.run_id, run);
 
     let expected = Run {
+        host_delivery: None, plan_parent_id: None, plan_item_id: None,
         audit: None,
         execution: None,
         run_id: run,

@@ -799,6 +799,11 @@ impl Connection {
             "gate.leadResolve" => self.lead_resolve(parse_params(params)?).await,
             "gate.deny" => self.gate_deny(parse_params(params)?).await,
             // Socket-only human evidence. It is deliberately absent from MCP and proxy tools.
+            "delivery.inspect" => {
+                let p: RecoveryPreviewParams = parse_params(params)?;
+                to_value(&self.core.delivery_view(p.run_id).await.map_err(RpcError::from_core)?)
+            }
+            "delivery.decide" => to_value(&self.core.delivery(parse_params(params)?, self.actor()).await.map_err(RpcError::from_core)?),
             "verification.external" => self.external_verification(parse_params(params)?).await,
             "verification.source_inventory" => self.source_inventory(parse_params(params)?).await,
             "run.recovery" => {
@@ -841,10 +846,11 @@ impl Connection {
                         .map_err(RpcError::from_core)?,
                 )
             }
-            // The three socket-only team methods (design Rev 26, § Team layer). They are **not**
+            // The socket-only team methods (design Rev 26, § Team layer). They are **not**
             // MCP tools and must never become any: an agent that could re-team itself mid-run
             // could pick its own reviewer, and the shape of the team is the human's decision.
             "roles.list" => self.roles_list(parse_params(params)?),
+            "team.preflight" => self.team_preflight(parse_params(params)?).await,
             "team.get" => self.team_get(parse_params(params)?),
             "team.set" => self.team_set(parse_params(params)?),
             _ => Err(RpcError::unknown_method(method)),
@@ -1301,6 +1307,9 @@ impl Connection {
         Ok(json!({ "ok": true, "ignoredRoles": team.ignored_roles }))
     }
 }
+
+#[path = "preflight.rs"]
+mod preflight;
 
 /// The CLI a provider is spawned as — the `PROGRAM` constants of `providers::claude` and
 /// `providers::codex`, which are private to those modules.

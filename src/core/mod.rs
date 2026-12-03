@@ -17,12 +17,14 @@
 
 mod caller_scope;
 mod cancellation;
+pub mod delivery;
 pub mod gates;
 pub mod handoff;
 pub mod lifecycle;
 mod local_checks;
 pub mod plan;
 pub mod policy;
+pub mod preflight;
 pub mod recovery;
 pub mod registry;
 pub mod retention;
@@ -148,6 +150,15 @@ pub enum HumanDecision {
 ///   at its own variant.
 #[derive(Debug)]
 pub enum Command {
+    DeliveryView { id: RunId, reply: Reply<delivery::View> },
+    DeliveryStart { target: delivery::Target, reply: Reply<(delivery::View, Option<delivery::Lock>)> },
+    DeliveryFinish { target: delivery::Target, decision: Box<delivery::Decision>, proof: HumanProof,
+        guard: Option<OwnedMutexGuard<()>>, reply: Reply<delivery::Summary> },
+    TeamPreflight {
+        execution: Box<types::RunExecution>,
+        observations: Vec<preflight::AccountObservation>,
+        reply: Reply<Vec<preflight::Worker>>,
+    },
     WorkerTranscript { query: transcript::Query, reply: Reply<transcript::Page> },
     CheckStart {
         request: crate::checks::Request,
@@ -196,6 +207,7 @@ pub enum Command {
     RetireWorktree {
         request: retention::Request,
         by: Actor,
+        proof: Option<HumanProof>,
         reply: Reply<retention::Outcome>,
     },
     LeadStart {
@@ -656,6 +668,7 @@ pub fn loop_dispatch(reg: &Registry, attempt: &AttemptId) -> Option<LoopBranch> 
 ///   At most one reply is ever parked per gate: the second resolution of a gate observes a
 ///   non-`Pending` status and is answered `AlreadyResolved` without reaching here.
 pub struct Core {
+    account_observations: preflight::Observations,
     local_checks: HashMap<uuid::Uuid, local_checks::Pending>,
     pub lifecycle: lifecycle::Lifecycle,
     cancellation: cancellation::Cancellation,
@@ -753,6 +766,7 @@ impl Core {
             })
             .collect();
         let mut core = Self {
+            account_observations: Default::default(),
             local_checks: HashMap::new(),
             lifecycle: lifecycle::Lifecycle::default(),
             lead_authority: lead_authority::LeadAuthority::default(),
@@ -880,7 +894,11 @@ impl Core {
             Command::RetentionInventory { query, reply } => {
                 let _ = reply.send(Ok(self.retention_inventory(&query)));
             }
-            Command::RetireWorktree { request, by, reply } => {
+            Command::RetireWorktree { request, by, proof, reply } => {
+                if request.integrated_sha.is_none() {
+                    let confirmed = request.external_prompt().and_then(|p| human_confirmation::require(proof, &p));
+                    if let Err(error) = confirmed { let _ = reply.send(Err(error)); return; }
+                }
                 if let Err((reply, error)) = self.begin_retirement(request, by, reply) {
                     let _ = reply.send(Err(error));
                 }
@@ -947,6 +965,16 @@ impl Core {
                 self.after_turn().await;
             }
             Command::AwaitResult { agent, reply } => self.park_waiter(agent, reply),
+            Command::TeamPreflight { execution, observations, reply } => {
+                let _ = reply.send(self.preflight_workers(&execution, observations));
+            }
+            Command::DeliveryView { id, reply } => { let _ = reply.send(self.delivery_view(id)); }
+            Command::DeliveryStart { target, reply } => { let _ = reply.send(self.delivery_start(&target)); }
+            Command::DeliveryFinish { target, decision, proof, guard, reply } => {
+                let _ = reply.send(self.delivery_finish(target, *decision, proof));
+                drop(guard);
+                self.after_turn().await;
+            }
             Command::WorkerTranscript { query, reply } => {
                 let _ = reply.send(transcript::page(&self.registry, &query));
             }
@@ -1856,6 +1884,7 @@ impl Core {
             (None, None) => self.registry.runs().cloned().collect(),
         };
         for run in &mut runs {
+            self.registry.project_run_history(run);
             run.run_budget_usd = run.effective_budget_usd(self.roles.defaults.run_budget_usd);
             if let Some(execution) = &mut run.execution {
                 execution.lead_approval_run_id = self.lead_approval_root(&run.run_id);
@@ -1989,7 +2018,11 @@ impl Core {
             parent_agent_id: agent.parent_agent_id,
             provider: agent.provider,
             model: agent.model.clone(),
-            process_state: agent.status,
+            process_state: if run.status == RunStatus::ExternallyClosed {
+                AgentStatus::Closed
+            } else {
+                agent.status
+            },
             turn_state: run.loop_state,
             last_activity_at,
             last_message: self.last_message(run, agent),
@@ -2082,6 +2115,9 @@ fn recommended_next(
 ) -> RecommendedNext {
     use crate::core::types::ErrorCode;
 
+    if run.status == RunStatus::ExternallyClosed {
+        return RecommendedNext::Wait;
+    }
     if let Some(error) = error {
         if matches!(
             error.code,
@@ -2105,6 +2141,7 @@ fn recommended_next(
             }
         }
         RunStatus::Running
+        | RunStatus::ExternallyClosed
         | RunStatus::Completed
         | RunStatus::Integrated
         | RunStatus::Cancelled
@@ -2332,8 +2369,43 @@ impl CoreHandle {
         request: retention::Request,
         by: Actor,
     ) -> Result<retention::Outcome, CoreError> {
-        self.ask(|reply| Command::RetireWorktree { request, by, reply })
-            .await
+        let _admission = self.2.request().ok_or(CoreError::Unavailable)?;
+        let proof = if request.integrated_sha.is_none() {
+            let inventory = self
+                .retention_inventory(retention::InventoryQuery {
+                    run_id: Some(request.run_id),
+                    lineage_id: Some(request.lineage_id),
+                })
+                .await?;
+            if !matches!(by, Actor::Socket { .. })
+                || !inventory.items.iter().any(|item| {
+                    item.disposition == retention::Disposition::Eligible
+                        && item.draft_sha.is_some()
+                        && item.integrated_sha.is_none()
+                        && item.draft_sha == request.draft_sha
+                        && item.delivered_sha == request.delivered_sha
+                        && item.evidence_hash == request.evidence_hash
+                        && item.worktree == request.worktree
+                        && item.seq == request.expected_seq
+                        && item.branch.as_ref() == Some(&request.branch)
+                        && item.confirmation_token.as_ref() == Some(&request.preview_token)
+                })
+            {
+                return Err(human_confirmation::refused(
+                    "request a fresh exact external retirement preview",
+                ));
+            }
+            Some(human_confirmation::request(request.external_prompt()?).await?)
+        } else {
+            None
+        };
+        self.ask(|reply| Command::RetireWorktree {
+            request,
+            by,
+            proof,
+            reply,
+        })
+        .await
     }
 
     /// # Errors

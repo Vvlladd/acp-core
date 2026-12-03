@@ -186,6 +186,70 @@ fn gate_payload(state_dir: &Path, run: &RunId, gate: &GateId) -> GatePayload {
 // PASS → integrate gate → commit
 // ---------------------------------------------------------------------------
 
+#[test]
+fn long_summary_is_repaired_once_and_replays_without_another_builder() {
+    use sha2::{Digest, Sha256};
+
+    common::with_shared_env(|| async {
+        let world = LoopWorld::new("pass", &[("ACP_FAKE_LONG_SUMMARY", "builder")]);
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let out = actor
+            .handle
+            .delegate(delegate_builder(loop_task("long-summary")))
+            .await
+            .expect("accepted");
+        let envelope = await_done(&actor.handle, out.agent_id).await;
+        assert_eq!(envelope.status, AttemptStatus::Succeeded, "{envelope:?}");
+        let events = wait_for_log(&world, &out.run_id, "integration gate", |events| {
+            !gates_of(events, GateKind::Integrate).is_empty()
+        })
+        .await;
+        let builders: Vec<_> = attempts_started(&events)
+            .into_iter()
+            .filter(|(_, agent, _)| *agent == out.agent_id)
+            .collect();
+        assert_eq!(builders.len(), 1);
+        assert_eq!(agents_of(&events, RoleName::Builder), vec![out.agent_id]);
+        assert_eq!(worktrees_created(&events), vec![out.worktree]);
+        assert!(strikes(&events).is_empty());
+        assert_eq!(frozen(&events).len(), 1);
+        quiesce(&actor.handle).await;
+        actor.stop().await;
+
+        let replay = world.reopen();
+        let attempt = replay.attempt(&builders[0].0).expect("recorded builder");
+        let repair = attempt
+            .summary_repair
+            .as_ref()
+            .expect("repair metadata replayed");
+        assert_eq!(repair.original_chars, 4_800);
+        assert_eq!(attempt.structured_valid, Some(true));
+        let original = std::fs::read(attempt.dir.join("result.original.json")).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&original)),
+            repair.original_sha256
+        );
+        let mut full: Value = serde_json::from_slice(&original).unwrap();
+        assert_eq!(full["summary"], "試".repeat(4_800));
+        let short = attempt.structured.as_ref().unwrap();
+        assert_eq!(short["summary"].as_str().unwrap().chars().count(), 4_000);
+        assert!(short["summary"]
+            .as_str()
+            .unwrap()
+            .contains("result.original.json"));
+        full["summary"] = short["summary"].clone();
+        assert_eq!(&full, short, "only the summary may change");
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(attempt.dir.join("result.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved, *short);
+        assert_eq!(
+            replay.run(&out.run_id).unwrap().status,
+            RunStatus::AwaitingGate
+        );
+    });
+}
+
 /// The whole Phase-1 loop in one test: steps 1-6 (`delegate`), 7-13 (tail, freeze), 14-15 (the
 /// reviewer the loop starts by itself), 16 (the integrate gate) and 18 (the human's approval and
 /// the commit it authorises).

@@ -823,6 +823,15 @@ exit 1
         quiesce(&replay_handle).await;
         assert_eq!(attempts_started(&world.events(&out.run_id)).len(), 3);
 
+        let rejected = replay_handle
+            .delegate(delegate_builder(loop_task("T37-repeat-refused-reviewer")))
+            .await
+            .expect_err("a replayed reviewer refusal blocks a new build before allocating work");
+        assert!(rejected.to_string().contains("recheck_prior_model_refusal"), "{rejected}");
+        let unchanged = replay_handle.status(StatusQuery::default()).await.expect("read replayed history");
+        assert_eq!(unchanged.runs.len(), 1);
+        assert_eq!(unchanged.attempts.len(), 3);
+
         // Once access returns, deliberate recovery reuses the draft and still runs every selected
         // check before presenting the unchanged human integration gate.
         std::fs::write(&available, "available\n").expect("restore fake provider access");

@@ -478,8 +478,8 @@ pub fn check_delegate<'a>(
     }
 
     let run = req.run_id.and_then(|id| ctx.registry.run(&id));
-    if run.is_some_and(|r| r.status == RunStatus::Cancelled) {
-        return Err(PolicyError::new(PolicyCode::RunBlocked, "cancelled runs cannot accept new work; start a new task"));
+    if run.is_some_and(|r| matches!(r.status, RunStatus::Cancelled | RunStatus::ExternallyClosed)) {
+        return Err(PolicyError::new(PolicyCode::RunBlocked, "closed or cancelled runs cannot accept new work; start a new task"));
     }
     if let SessionSpec::Resume(agent) = req.session {
         if native_access_paused(ctx.registry, &agent) {
@@ -487,8 +487,8 @@ pub fn check_delegate<'a>(
                 "worker-specific native access verification is unavailable"));
         }
         if ctx.registry.agent(&agent).and_then(|a| ctx.registry.run(&a.run_id))
-            .is_some_and(|r| r.status == RunStatus::Cancelled) {
-            return Err(PolicyError::new(PolicyCode::RunBlocked, "cancelled runs cannot be resumed; start a new task"));
+            .is_some_and(|r| matches!(r.status, RunStatus::Cancelled | RunStatus::ExternallyClosed)) {
+            return Err(PolicyError::new(PolicyCode::RunBlocked, "closed or cancelled runs cannot be resumed; start a new task"));
         }
     }
     if let SessionSpec::Resume(agent) = req.session {
@@ -588,8 +588,8 @@ pub fn check_send_message<'a>(
         return Err(PolicyError::new(PolicyCode::DelegationNotAllowed,
             "security checks are single-use inspections; start a new workflow for new input"));
     }
-    if ctx.registry.run(&handle.run_id).is_some_and(|r| r.status == RunStatus::Cancelled) {
-        return Err(PolicyError::new(PolicyCode::RunBlocked, "this task was cancelled; start a new task"));
+    if ctx.registry.run(&handle.run_id).is_some_and(|r| matches!(r.status, RunStatus::Cancelled | RunStatus::ExternallyClosed)) {
+        return Err(PolicyError::new(PolicyCode::RunBlocked, "this task was closed or cancelled; start a new task"));
     }
     if handle.status == AgentStatus::Closed || !handle.resumable {
         return Err(PolicyError::new(

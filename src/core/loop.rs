@@ -898,6 +898,7 @@ impl Core {
                 effort: resolved.effort,
             },
         );
+        self.check_provider_admission(&execution)?;
         let run = req.run_id.unwrap_or_else(RunId::new_v4);
         let terminal_claim = terminal.map(|owner| self.record_terminal_lead(owner, run)).transpose()?;
         let new_run = self.registry.run(&run).is_none();
@@ -1790,7 +1791,7 @@ impl Core {
             .registry
             .attempt(&attempt)
             .and_then(|a| self.registry.run(&a.run_id))
-            .is_some_and(|r| r.status == RunStatus::Cancelled)
+            .is_some_and(|r| matches!(r.status, RunStatus::Cancelled | RunStatus::ExternallyClosed))
         {
             return;
         }
@@ -4279,6 +4280,14 @@ impl Core {
             )
             .into());
         }
+        for item in &plan.items {
+            if item.kind == PlanItemKind::Work {
+                let mut selected = execution.clone();
+                selected.steps.verify = item.verify.unwrap_or(execution.steps.verify);
+                selected.steps.review = item.review.unwrap_or(execution.steps.review);
+                self.check_provider_admission(&selected)?;
+            }
+        }
         // Validated *before* the container run is minted, against whatever lead is live right now
         // (T84) — the same daemon-owned fact `delegate` checks, so a caller cannot widen its own
         // attribution window by racing the mint.
@@ -4347,7 +4356,7 @@ impl Core {
         if self
             .registry
             .run(container)
-            .is_some_and(|r| r.status == RunStatus::Cancelled)
+            .is_some_and(|r| matches!(r.status, RunStatus::Cancelled | RunStatus::ExternallyClosed))
         {
             return;
         }
@@ -4378,7 +4387,7 @@ impl Core {
                                 None,
                             );
                         }
-                        Some(RunStatus::Blocked | RunStatus::Failed | RunStatus::Cancelled) => {
+                        Some(RunStatus::Blocked | RunStatus::Failed | RunStatus::Cancelled | RunStatus::ExternallyClosed) => {
                             self.plan_item_blocked(container, &proj, &item.id);
                         }
                         Some(_) => {}
@@ -5042,7 +5051,7 @@ impl Core {
         }
         if matches!(
             run.status,
-            RunStatus::Completed | RunStatus::Integrated | RunStatus::Cancelled | RunStatus::Failed
+            RunStatus::Completed | RunStatus::Integrated | RunStatus::Cancelled | RunStatus::Failed | RunStatus::ExternallyClosed
         ) {
             return Err(PolicyError::new(
                 PolicyCode::RunBlocked,
@@ -5625,6 +5634,7 @@ impl Core {
     /// no-op once a reviewer (or integrate gate for a no-review team) exists.
     fn continue_external_verification(&mut self, gate_id: GateId) {
         let Some(gate) = self.registry.gate(&gate_id).cloned() else { return; };
+        if self.registry.run(&gate.run_id).is_some_and(|r| r.status == RunStatus::ExternallyClosed) { return; }
         if gate.kind != GateKind::ExternalVerification || gate.status != GateStatus::Approved {
             return;
         }

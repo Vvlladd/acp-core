@@ -350,6 +350,10 @@ fn create_gate_inner(
         return Err(CoreError::UnknownRun(*run));
     }
 
+    if reg.run(run).is_some_and(|r| r.status == RunStatus::ExternallyClosed) {
+        return Err(policy::PolicyError::new(policy::PolicyCode::RunBlocked,
+            "an externally closed run cannot accept new gates").into());
+    }
     if g.kind == GateKind::Integrate && reg.run(run).and_then(|r| r.execution.as_ref())
         .is_some_and(|e| e.mode != crate::core::types::RunMode::Build) {
         return Err(policy::PolicyError::new(policy::PolicyCode::DelegationNotAllowed,

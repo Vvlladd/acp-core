@@ -391,6 +391,7 @@ impl Core {
             || matches!(
                 task.status,
                 RunStatus::Cancelled
+                    | RunStatus::ExternallyClosed
                     | RunStatus::Integrated
                     | RunStatus::Completed
                     | RunStatus::Failed

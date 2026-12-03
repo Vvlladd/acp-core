@@ -1851,6 +1851,61 @@ pub async fn head_sha(wt: &Path) -> Result<String, GitError> {
     checked_sha("head_sha", out.stdout().trim())
 }
 
+pub(crate) async fn delivery_checkout(repo: &Path, wt: &Path) -> Result<bool, GitError> {
+    Ok(repo_root(wt).await? == wt && common_dir(repo).await? == common_dir(wt).await?)
+}
+
+/// Match the retirement policy, including ignored and untracked products.
+pub(crate) async fn delivery_clean(wt: &Path) -> Result<bool, GitError> {
+    let status = git(
+        "delivery_status",
+        wt,
+        [
+            tok("status"),
+            tok("--porcelain"),
+            tok("-z"),
+            tok("--untracked-files=all"),
+            tok("--ignored=matching"),
+        ],
+    )
+    .await?;
+    Ok(status.into_raw().is_empty())
+}
+
+/// Preserve the delivered commit independently from the draft branch. Never replace a ref.
+pub(crate) async fn delivery_commit(
+    repo: &Path,
+    sha: &str,
+    preserve: bool,
+) -> Result<(), GitError> {
+    if resolve_ref(repo, sha).await? != sha {
+        return Err(retirement_invalid(
+            "the delivered revision must be an exact local commit",
+        ));
+    }
+    if preserve {
+        let name = format!("refs/acp/delivered/{sha}");
+        if !resolve_ref(repo, &name)
+            .await
+            .is_ok_and(|found| found == sha)
+        {
+            git(
+                "delivery_ref",
+                repo,
+                [
+                    tok("update-ref"),
+                    tok("--no-deref"),
+                    OsStr::new(&name),
+                    OsStr::new(sha),
+                    OsStr::new(&"0".repeat(40)),
+                ],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Raw `git status --porcelain` text, verbatim — this is what the retry prompt shows the worker.
 pub async fn status_porcelain(wt: &Path) -> Result<String, GitError> {
     let out = git("status_porcelain", wt, [tok("status"), tok("--porcelain")]).await?;

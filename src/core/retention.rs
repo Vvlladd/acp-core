@@ -37,6 +37,12 @@ pub struct Item {
     pub worktree: PathBuf,
     pub branch: Option<String>,
     pub integrated_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_hash: Option<String>,
     pub disposition: Disposition,
     pub reason: String,
     pub retired: bool,
@@ -72,7 +78,14 @@ pub struct Request {
     pub expected_seq: u64,
     pub worktree: PathBuf,
     pub branch: String,
-    pub integrated_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_hash: Option<String>,
     pub preview_token: String,
 }
 
@@ -101,6 +114,95 @@ fn refuse(reason: impl Into<String>) -> CoreError {
     PolicyError::new(PolicyCode::RecoveryUnavailable, reason).into()
 }
 
+impl Request {
+    fn checkout_sha(&self) -> &str {
+        self.integrated_sha
+            .as_deref()
+            .or(self.draft_sha.as_deref())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn external_prompt(&self) -> Result<super::HumanPrompt, CoreError> {
+        let path = super::human_confirmation::preview(&self.worktree.to_string_lossy(), 220);
+        super::HumanPrompt::new("retire.external", self, "Retire this external delivery draft?",
+            format!("Run {} · lineage {} · sequence {}\n{}\nDraft {}\nDelivered {}\nEvidence {}\nEnd draft resumability and move this exact clean worktree to recoverable Trash. The draft and delivery keep separate refs. No space is reclaimed by moving it.",
+                self.run_id, self.lineage_id, self.expected_seq, path, self.checkout_sha(),
+                self.delivered_sha.as_deref().unwrap_or_default(), self.evidence_hash.as_deref().unwrap_or_default()), "Retire draft")
+    }
+}
+
+fn external(run: &Run, lineage: &LineageState) -> Option<(String, String, String)> {
+    let s = run.host_delivery.as_ref()?;
+    let draft = s.draft.as_ref()?;
+    (run.status == RunStatus::ExternallyClosed
+        && run.integrated_sha.is_none()
+        && s.disposition != super::delivery::Disposition::Recorded
+        && s.closed_by.is_some()
+        && s.target.lineage_id == Some(lineage.lineage_id)
+        && s.target.worktree.as_ref() == Some(&lineage.worktree)
+        && draft.clean
+        && (s.target.diff_hash.is_none() || draft.patch_verified))
+        .then(|| {
+            (
+                draft.head.clone(),
+                s.delivered_sha.clone(),
+                s.evidence_hash.clone(),
+            )
+        })
+}
+
+// A retirement event can precede the move. Until the exact path has gone, even
+// a retry must still match the source inventory, including ignored files and modes.
+pub(super) async fn verify_external_draft(
+    repo: &std::path::Path,
+    state: &std::path::Path,
+    request: &Request,
+    delivery: Option<&super::delivery::Summary>,
+    already_retired: bool,
+) -> Result<(), GitError> {
+    let Some(delivered) = &request.delivered_sha else {
+        return Ok(());
+    };
+    let invalid = |reason: &str| GitError::RecoveryInvalid {
+        reason: reason.into(),
+    };
+    let reference = format!("refs/acp/delivered/{delivered}");
+    if git::resolve_ref(repo, &reference).await? != *delivered {
+        return Err(invalid("the delivered recovery ref changed"));
+    }
+    let summary = delivery.ok_or_else(|| invalid("missing external delivery record"))?;
+    if summary.target.diff_hash.is_some() && !super::delivery::patch_verified(&summary.target).await
+    {
+        return Err(invalid("the frozen draft artifact is no longer available"));
+    }
+    if already_retired
+        && matches!(
+            git::PreviewCheckout::capture(&request.worktree),
+            Ok(git::PreviewCheckout::Absent)
+        )
+    {
+        // The normal retirement handoff validates the existing receipt and Trash location.
+        return Ok(());
+    }
+    git::verify_closed_worktree(
+        repo,
+        &request.worktree,
+        state,
+        &request.run_id.to_string(),
+        &request.lineage_id.to_string(),
+    )
+    .await?;
+    let current = git::source_inventory_hash(&request.worktree).await?;
+    if summary
+        .draft
+        .as_ref()
+        .is_none_or(|d| d.inventory != current)
+    {
+        return Err(invalid("draft changed since closure, keeping the worktree"));
+    }
+    Ok(())
+}
+
 fn preview_token(repo: &std::path::Path, request: &Request, checkout: &git::PreviewCheckout) -> String {
     let mut hash = Sha256::new();
     for field in [
@@ -110,10 +212,15 @@ fn preview_token(repo: &std::path::Path, request: &Request, checkout: &git::Prev
         request.expected_seq.to_string().as_bytes(),
         request.worktree.as_os_str().as_bytes(),
         request.branch.as_bytes(),
-        request.integrated_sha.as_bytes(),
+        request.checkout_sha().as_bytes(),
     ] {
         hash.update((field.len() as u64).to_be_bytes());
         hash.update(field);
+    }
+    if request.draft_sha.is_some() {
+        hash.update(b"external");
+        hash.update(request.delivered_sha.as_deref().unwrap_or_default().as_bytes());
+        hash.update(request.evidence_hash.as_deref().unwrap_or_default().as_bytes());
     }
     hash.update(serde_json::to_vec(checkout).expect("checkout identity contains only integers"));
     let digest = hash.finalize();
@@ -122,7 +229,7 @@ fn preview_token(repo: &std::path::Path, request: &Request, checkout: &git::Prev
 }
 
 impl Core {
-    fn retirement_run_busy(&self, run: &Run) -> bool {
+    pub(super) fn retirement_run_busy(&self, run: &Run) -> bool {
         let id = run.run_id;
         self.supervisor.owns_work_for_run(id)
             || self
@@ -176,6 +283,10 @@ impl Core {
             else {
                 continue;
             };
+                let outside = external(run, lineage);
+                let draft_sha = outside.as_ref().map(|v| v.0.clone());
+                let delivered_sha = outside.as_ref().map(|v| v.1.clone());
+                let evidence_hash = outside.as_ref().map(|v| v.2.clone());
                 let created = recorded.branch.clone();
                 let retired = self
                     .registry
@@ -217,7 +328,9 @@ impl Core {
                         Disposition::Retained,
                         "review is still in progress and the worktree remains resumable".into(),
                     )
-                } else if run.status != RunStatus::Integrated || run.integrated_sha.is_none() {
+                } else if run.status == RunStatus::ExternallyClosed && outside.is_none() {
+                    (Disposition::Retained, "external closure did not preserve a clean draft for this exact lineage".into())
+                } else if outside.is_none() && (run.status != RunStatus::Integrated || run.integrated_sha.is_none()) {
                     (
                         Disposition::Retained,
                         format!("the run is {:?} and remains recoverable", run.status)
@@ -228,7 +341,7 @@ impl Core {
                         Disposition::Retained,
                         "the task lifecycle has not reached its completed state".into(),
                     )
-                } else if !integrated_here {
+                } else if !integrated_here && outside.is_none() {
                     (
                         Disposition::Retained,
                         "this lineage was not the worktree used for the recorded integration"
@@ -253,11 +366,13 @@ impl Core {
                             "retirement is recorded; confirmation will revalidate the still-registered clean tree".into()
                         },
                     )
+                } else if outside.is_some() {
+                    (Disposition::Eligible, "Human closed external delivery. Retirement rechecks the draft and moves it to recoverable Trash. Both commits retain separate refs.".into())
                 } else {
-                    (Disposition::Eligible, "completed integration is recorded; confirmation will run exact ownership and content checks".into())
+                    (Disposition::Eligible, "Integration is recorded. Confirmation will check ownership and content.".into())
                 };
-                let token_request = match (&created, &run.integrated_sha) {
-                    (Some(branch), Some(integrated_sha))
+                let token_request = match &created {
+                    Some(branch)
                         if disposition == Disposition::Eligible =>
                     {
                         Some(Request {
@@ -267,7 +382,8 @@ impl Core {
                             expected_seq: run.last_seq,
                             worktree: lineage.worktree.clone(),
                             branch: branch.clone(),
-                            integrated_sha: integrated_sha.clone(),
+                            integrated_sha: run.integrated_sha.clone(),
+                            draft_sha: draft_sha.clone(), delivered_sha: delivered_sha.clone(), evidence_hash: evidence_hash.clone(),
                             preview_token: String::new(),
                         })
                     }
@@ -279,7 +395,7 @@ impl Core {
                     lineage_id: lineage.lineage_id,
                     seq: run.last_seq,
                     worktree: lineage.worktree.clone(),
-                    branch: created,
+                    branch: created, draft_sha, delivered_sha, evidence_hash,
                     integrated_sha: run.integrated_sha.clone(),
                     disposition,
                     reason,
@@ -316,12 +432,15 @@ impl Core {
                 "The task changed after preview; refresh the worktree inventory.",
             ));
         }
-        if run.status != RunStatus::Integrated
-            || run.integrated_sha.as_deref() != Some(&request.integrated_sha)
-        {
-            return Err(refuse(
-                "Only a completed integrated task can be cleaned up.",
-            ));
+        let outside = external(run, lineage);
+        let supplied = (request.draft_sha.as_ref(), request.delivered_sha.as_ref(), request.evidence_hash.as_ref());
+        if let Some((head, delivered, evidence)) = &outside {
+            if request.integrated_sha.is_some() || supplied != (Some(head), Some(delivered), Some(evidence)) {
+                return Err(refuse("The draft, delivered commit or evidence differs from the confirmed closure."));
+            }
+        } else if run.status != RunStatus::Integrated || run.integrated_sha.is_none()
+            || run.integrated_sha != request.integrated_sha || supplied != (None, None, None) {
+            return Err(refuse("Only an exact integrated or externally closed clean lineage can be retired."));
         }
         if run.loop_state != LoopState::Done {
             return Err(refuse(
@@ -358,10 +477,10 @@ impl Core {
                 "An agent is still starting or running in this worktree.",
             ));
         }
-        if !self.registry.retention_integrated(
+        if outside.is_none() && !self.registry.retention_integrated(
             &request.run_id,
             &request.worktree,
-            &request.integrated_sha,
+            request.checkout_sha(),
         ) {
             return Err(refuse(
                 "The integrated commit is not durably recorded for this exact worktree.",
@@ -418,6 +537,7 @@ impl Core {
             .repo_root
             .clone();
         let state_dir = self.state_dir.clone();
+        let delivery = self.registry.run(&request.run_id).and_then(|r| r.host_delivery.clone());
         let lock = self.supervisor.worktree_lock(&request.worktree);
         self.retention_waiters.insert(request.request_id, reply);
         let tx = self.tx.clone();
@@ -428,7 +548,10 @@ impl Core {
             let previewed = checkout.as_ref().is_ok_and(|observed|
                 sent.preview_token == preview_token(&repo, &sent, observed));
             let preserved = format!("refs/acp/retained/{}/{}", sent.run_id, sent.lineage_id);
-            let result = if !previewed {
+            let preserved_delivery = verify_external_draft(&repo, &state_dir, &sent, delivery.as_ref(), already_retired).await;
+            let result = if let Err(error) = preserved_delivery {
+                Err(error)
+            } else if !previewed {
                 Err(GitError::RecoveryInvalid { reason: "the worktree changed after preview; request a fresh preview".into() })
             } else if already_retired && matches!(checkout, Ok(git::PreviewCheckout::Absent)) {
                 Ok((preserved, false, None, guard))
@@ -436,7 +559,7 @@ impl Core {
                 git::prepare_previewed_retirement(
                     &repo,
                     &sent.worktree,
-                    &sent.integrated_sha,
+                    sent.checkout_sha(),
                     &sent.branch,
                     &state_dir,
                     git::RetirementTarget::new(&sent.run_id.to_string(), &sent.lineage_id.to_string()),
@@ -493,7 +616,7 @@ impl Core {
                 &request.run_id,
                 EventPayload::LineageClosed {
                     lineage_id: request.lineage_id,
-                    reason: "human-confirmed cleanup after completed integration".into(),
+                    reason: "human-confirmed cleanup of a settled lineage".into(),
                 },
             ) {
                 return self.finish_retirement_error(request.request_id, error.into());
@@ -502,7 +625,7 @@ impl Core {
         if !already_retired {
             if let Err(error) = self.registry.append(&request.run_id, EventPayload::WorktreeRetired {
                 path: request.worktree.clone(),
-                reason: "human-confirmed cleanup after completed integration; commit preserved by a refs/acp/retained ref".into(),
+                reason: "human-confirmed cleanup of a settled lineage; commit preserved by a refs/acp/retained ref".into(),
                 resumable: False,
             }) { return self.finish_retirement_error(request.request_id, error.into()); }
         }
@@ -512,20 +635,23 @@ impl Core {
             .expect("validated run")
             .repo_root
             .clone();
+        let delivery = self.registry.run(&request.run_id).and_then(|r| r.host_delivery.clone());
         let state_dir = self.state_dir.clone();
         let tx = self.tx.clone();
         let sent = request.clone();
         tokio::spawn(async move {
-            let result = git::quarantine_and_remove_worktree(
+            let result = async {
+                verify_external_draft(&repo, &state_dir, &sent, delivery.as_ref(), already_retired).await?;
+                git::quarantine_and_remove_worktree(
                 &repo,
                 &sent.worktree,
-                &sent.integrated_sha,
+                sent.checkout_sha(),
                 &state_dir,
                 &sent.branch,
                 git::RetirementTarget::new(&sent.run_id.to_string(), &sent.lineage_id.to_string()),
                 ticket,
-            )
-            .await;
+                ).await
+            }.await;
             drop(guard);
             let _ = tx
                 .send(Command::RetirementRemoved {
@@ -751,7 +877,7 @@ mod tests {
             expected_seq: core.registry.run(&seed.run).expect("run").last_seq,
             worktree: seed.path.clone(),
             branch: seed.branch.clone(),
-            integrated_sha: seed.sha.clone(),
+            integrated_sha: Some(seed.sha.clone()), draft_sha: None, delivered_sha: None, evidence_hash: None,
             preview_token: String::new(),
         };
         request.preview_token = preview_token(&core.repo_root, &request, &git::PreviewCheckout::capture(&request.worktree).unwrap());

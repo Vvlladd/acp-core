@@ -164,7 +164,28 @@ Integration checks those bytes under the same worktree lock used for finalizatio
 from host-composer delivery, which uses bounded-history heuristics rather than an unconditional
 exactly-once guarantee.
 
-Schema-invalid worker output remains invalid; ACP does not relax the checked-in schemas. A missing
+### Long worker summaries
+
+New builder and verifier attempts can correct one formatting error during finalization.
+The only schema violation must be a top-level `summary` longer than 4,000 Unicode characters.
+Verifier fields must agree with the verdict. Repairing a pass also requires at least
+one nonblank recorded command. ACP preserves the full parsed JSON as
+`result.original.json` in that attempt directory,
+marks the shortened summary and validates the whole document again. The normal
+`result.txt` keeps provider text. The validated document goes to `result.json`.
+The optional `summaryRepair` on `attempt.result` and the replayed attempt records
+`originalChars` and the SHA-256 of the exact original artifact in `originalSha256`.
+Use this record to identify a correction. All worker prose remains untrusted.
+
+The correction accepts at most 65,536 summary characters and 1 MiB each of original
+structured JSON and free text. A storage failure, conflicting prior copy or exceeded
+repair bound prevents acceptance and automatic repair of the draft. Identical copies
+can be reused after interruption. The correction itself starts no worker, changes
+no worktree and consumes no strike. Verdicts, source identity, failed or omitted checks,
+native access requests, workspace checks and integration decisions retain their usual
+meaning. Old failures remain in history.
+
+Other invalid outputs follow ordinary validation. A missing
 final output, malformed JSON, and a parsed document that violates the schema are reported
 distinctly. Schema diagnostics contain only bounded field paths, constraint names, and safe counts
 or observed lengths—never the rejected value or raw provider output. At most four violations and
@@ -372,6 +393,126 @@ for this admission check. A cancelled or stopped run cannot launch after the hel
 `acp down` stops the daemon but may leave workers alive for recovery. Never delete resumable
 worktrees merely because supervision stopped. See CLI help for human commands.
 
+## Record a separate host delivery
+
+For a blocked verifier on the original frozen checkout, keep using
+`external-inventory` and `external-verify` around the host checks. That route can
+supply verification for the existing workflow. Use **delivery** when a person
+wants to document a separate local commit or retire an obsolete task. This route
+never passes a worker check, creates an integration receipt, merges or publishes.
+
+Use a matching CLI and running owner. The new event `delivery.updated` and run
+status `externally_closed` require readers that understand them. Check compatibility
+before writing history or switching binaries. Older readers can omit or reject
+these records. Keep the current owner until it is safe to stop. Neither a lead grant
+nor an MCP call can approve these decisions.
+
+### Inspect and record
+
+1. Run `acp delivery-inspect <run-id> --repo <root>` (socket `delivery.inspect`).
+   Save the JSON in private scratch space outside the repository. It contains the
+   current `target`, the latest `summary` and the associated `evidence`, if any.
+   Copy the whole target unchanged. It binds the repository, run, sequence, last
+   lineage, builder attempt, worktree and available frozen evidence.
+2. Review the actual delivered commit and checks. Include the tool, inputs, test
+   membership, failures and omissions in a short, redacted text artifact. The
+   artifact will persist in local history. Keep credentials and raw logs out.
+3. Prepare a record file. In this template replace the empty target with the
+   inspected object, both SHA placeholders with the **same full local commit**
+   and the digest with the SHA-256 of the exact UTF-8 artifact, including any
+   trailing newline. Use the actual outcome and remaining work.
+
+```json
+{
+  "action": "record",
+  "target": {},
+  "evidence": {
+    "deliveredSha": "<40 lowercase hex digits>",
+    "provenance": "Maintainer checked the host revision on the build Mac",
+    "relationship": "Host ported the draft and changed the test fixture",
+    "checks": [{
+      "name": "App tests",
+      "commit": "<same commit>",
+      "outcome": "passed",
+      "artifact": "<redacted check evidence>",
+      "artifactSha256": "<64 lowercase hex digits>"
+    }],
+    "remaining": ["manual_qa", "merge"]
+  }
+}
+```
+
+For example, after filling in the evidence in `record.json`, use this in the scratch
+directory to copy the target from `inspect.json` and compute the digests.
+
+```sh
+python3 - <<'PYTHON'
+import hashlib, json, pathlib
+read = lambda name: json.loads(pathlib.Path(name).read_text(encoding="utf-8"))
+record = read("record.json")
+record["target"] = read("inspect.json")["target"]
+for check in record["evidence"]["checks"]:
+    check["artifactSha256"] = hashlib.sha256(check["artifact"].encode()).hexdigest()
+with open("prepared.json", "x", encoding="utf-8") as out:
+    json.dump(record, out, indent=2)
+PYTHON
+```
+
+Review the file, run `acp delivery prepared.json --repo <root>` (socket
+`delivery.decide`) and answer the macOS confirmation. Recording leaves the run
+open. Only settled blocked or failed runs with readable history and no pending
+decision or live work qualify. ACP verifies the local commit, hashes and exact
+decision. The person attests to provenance, the relationship to the draft and
+what ran. The socket client label is self-reported. A matching checkout inventory
+compares the draft to its frozen source. It says nothing about equivalence to the
+delivered commit.
+
+Use single-line provenance (200 bytes), relationship (300 bytes) and distinct
+check names (80 bytes). Up to 12 checks may each include 8,192 bytes of text.
+Outcomes are `passed`, `failed` or `skipped`. List up to five remaining actions
+from `manual_qa`, `merge`, `review`, `publish` and `other`. Use empty arrays
+when appropriate. The serialized evidence limit is 32,768 bytes. Ordinary status
+and notifications omit artifact text. Inspect returns it. Earlier decisions stay
+in the event log.
+
+### Decide separately
+
+Inspect again after recording. Copy the **new** target and `summary.evidenceHash`
+into a separate file. Replace the placeholders and select the disposition deliberately.
+
+```json
+{
+  "action": "close",
+  "target": {},
+  "evidenceHash": "<hash from the latest summary>",
+  "disposition": "delivered"
+}
+```
+
+Run `acp delivery close.json --repo <root>` and decide in the second macOS dialog.
+A changed sequence marks recorded evidence historical. A changed draft, artifact
+or target also prevents reuse. Inspect and record again if the decision changes.
+
+- **Delivered** requires a retained, hash-verified frozen patch and one or more
+  reported checks, all passing on the named commit. Review any draft differences.
+- **Superseded** ends obsolete work with the named replacement commit. It can
+  preserve failed, skipped or absent checks. A run without a frozen candidate,
+  including a plan container, can only be superseded. If a recorded checkout is
+  absent under its verified parent, the summary has a null draft and retirement
+  stays unavailable. An inaccessible or redirected checkout cannot be confirmed.
+- **Leave open** by omitting the close request whenever the relationship or
+  remaining work needs investigation.
+
+Closure stops new turns and releases that run's idle blocker. The original results,
+session records, files, outstanding actions and unrelated work survive. No skipped
+dependency becomes successful. Inspect the parent and its other children before
+separately superseding a blocked plan once children settle. The browser groups
+items by replayed `planParentId` and `planItemId`. Archiving changes visibility only.
+
+The daemon preserves the delivered commit at `refs/acp/delivered/<sha>`. If the
+run changes after confirmation but before the event is accepted, the ref can remain.
+Only the durable decision establishes the outcome. Inspect before repeating a request.
+
 ## Retained worktrees and deliberate cleanup
 
 Successful integration retains its ACP worktree so the recorded provider session remains
@@ -382,7 +523,7 @@ and `lineageId`/`--lineage-id` selectors. Selection happens before the same 128-
 known lineage remains addressable beyond the unfiltered page. Retirement always requests a
 run-scoped inventory. If that scoped run itself is truncated, the CLI requires an explicit lineage
 instead of choosing from an incomplete result.
-Ordinary `acp gc` keeps its existing narrow selection: only closed lineages that already carry a
+Ordinary `acp gc` skips externally closed runs. It considers only closed lineages that already carry a
 `worktree.retired` event. Its removal now shares the exact identity, ignored-aware cleanliness,
 Trash handoff, and preserved-ref checks, so an unsafe candidate is reported and retained. A
 historically integrated lineage is bound to its recorded integration commit; an exhausted,
@@ -390,7 +531,7 @@ non-integrated lineage is instead bound to the base commit in its exact `worktre
 An advanced branch, dirty/untracked/ignored content, missing ownership, or an unavailable recovery
 receipt is preserved rather than treated as an absent candidate.
 
-`acp worktree retire <runId>` previews the exact repository, run, lineage, sequence, path, branch,
+For integrated work, `acp worktree retire <runId>` previews the exact repository, run, lineage, sequence, path, branch,
 and integrated commit and prints a `confirmationToken` bound to all of them. Repeating it with
 `--confirm <confirmationToken>` is a deliberate human socket action. The token carries the
 original preview sequence; the CLI does not substitute a newly fetched sequence during confirmation. The daemon
@@ -401,8 +542,19 @@ presence. No MCP tool exposes confirmation, and an MCP actor is rejected by the 
 state change, request a fresh preview and use its new token; deterministic tokens remain valid
 across a daemon restart only while the exact recorded preview remains current.
 
+External closure has a separate retirement path. Request a fresh preview with
+`acp worktree retire <runId> --lineage-id <lineageId>`. Inspect the draft SHA,
+delivered SHA, evidence hash and path. If the person chooses to retire it, repeat
+with the exact `--confirm <confirmationToken>` and answer the additional macOS
+dialog. Socket requests use `draftSha`, `deliveredSha` and `evidenceHash` in
+place of `integratedSha`. Only the recorded clean lineage can qualify. Confirmation
+rechecks its source inventory, available frozen patch, original registration,
+delivered ref and exact preview. Missing evidence, unmatched lineages and dirty
+drafts stay on disk. Retirement ends lineage resumability. Report the recovery
+ref and Trash location. A move to Trash reclaims no measured space.
+
 Under the same per-worktree lock used by attempts and integration, confirmation verifies the exact
-registered ACP branch and Git administration identity, the integrated commit, and an empty Git
+registered ACP branch and Git administration identity, the expected checkout commit, and an empty Git
 status that includes modified, untracked, and ignored entries. Ignored content is therefore user
 data and causes preservation, not removal. A `refs/acp/retained/<runId>/<lineageId>` ref preserves
 the commit outside the linked worktree. Only then is `worktree.retired{resumable:false}` recorded.
@@ -463,6 +615,107 @@ and the reported cached count is retained rather than hidden.
 This normalization is prospective. Raw provider stdout remains verbatim, and ACP does not rewrite
 persisted token or spend records. Historical attempts, including blocked runs, therefore retain the
 accounting recorded by the version that executed them.
+
+## Preflight before delegation
+
+Run `acp team preflight --repo <root>` after selecting the team and before a build,
+worker plan or audit. The CLI calls the connected owner's socket-only `team.preflight`
+and checks `preflightVersion: 1`. An unsupported command or method identifies the
+component that needs updating. Version labels alone cannot establish compatibility.
+
+The report identifies the selection source, mode, enabled assignments, requested
+effort (absent means provider default), executable presence on the owner's PATH,
+dated rate or unknown pricing, latest admission evidence and current account evidence.
+An unknown rate makes the overall cost estimate incomplete. `blocked: true` gives
+CLI exit 1. Stop setup and address each issue. Exit 0 allows proceeding with the
+reported limitations. Provider entitlement, native tests and actual cost can still
+be unknown. A plain preflight sends no prompts and reads no account files.
+
+For item overrides, supply a JSON file with the same optional `verify` and `review`
+booleans as the work item. For an explicit one-off builder model, include
+`builderModel` with that exact model. The owner validates the resulting assignment
+without writing the team. Recheck changed assignments. The daemon checks actual
+assignments again on new delegation, including plan item overrides and audits.
+A recorded model refusal or a fresh negative account report blocks that combination
+before work allocation. Deliberate recovery of an existing draft keeps its own rules.
+
+### Native verification
+
+Use `acp team preflight --native` for native tasks, including nested projects.
+By default the owner looks for a root Xcode project, workspace or Tuist manifest
+among at most 512 entries. A detected marker or inconclusive scan selects host
+verification. A file with `native: false` skips the hint for unrelated work.
+
+The current providers cannot prove a future worker's native permissions before
+launch. For `hostVerification`, exercise the listed prerequisites in the intended
+host before edits. Verify simulator service and destination, generated workspace
+and test membership, toolchain trust, package cache access and writable result
+paths outside the checkout. The optional `hostChecks` map accepts `available`,
+`unavailable`, `unknown` and `notRequired` for the named capabilities. A reported
+unavailable prerequisite blocks setup. The map describes this request only.
+Keep native checks with the host and worker access unchanged. Retain selected checks
+and follow the human evidence procedure if the verifier is blocked.
+
+For concrete checks run `acp team preflight <file.json>` with a CLI-only
+`hostProbe` object. Select just the fields relevant to the intended host.
+
+```json
+{
+  "hostProbe": {
+    "workspace": "/absolute/project/App.xcworkspace",
+    "packageCache": "/absolute/cache",
+    "resultDirectory": "/absolute/results",
+    "xcode": true,
+    "simulatorId": "11111111-2222-4333-8444-555555555555"
+  }
+}
+```
+
+The invoking CLI checks for a workspace manifest, directory write/search access
+outside the checkout, the selected Xcode's build tool via `xcrun --find`, and
+the selected simulator in the available device list. Each probe has an eight-second
+deadline. Command output is capped at 1 MiB. Any failed or unknown requested probe
+blocks setup. The CLI keeps paths and device identity local. These results describe
+that CLI process. Scheme membership, actual build and test execution, project trust
+and the future worker's access still require their own evidence.
+
+### Account evidence
+
+When available, inspect the intended provider's own model picker or admission
+feedback under the actual account and authentication mode. A saved catalog and
+a prior success alone leave present availability unknown. ACP never switches
+models on refusal. The owner indexes model refusals and successful attempts from
+recorded execution by exact provider, model and requested effort, including replay.
+Only a success that started after a refusal can clear it. Equal timestamps favor refusal.
+Legacy attempts without attributable selections supply no evidence.
+
+A person can supply an observation using `acp team preflight <file.json>`.
+Replace the illustrative timestamp with the observation's Unix time in seconds.
+Use a selected assignment from the report. Include `refusalAttemptId` equal to
+`latestAdmission.attemptId` when that record is a refusal.
+
+```json
+{
+  "native": true,
+  "hostChecks": {"simulator": "available", "resultDirectory": "unknown"},
+  "accounts": [{
+    "assignment": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+    "authMode": "subscription",
+    "observedAtUnix": 1700000000,
+    "status": "unavailable"
+  }]
+}
+```
+
+Use `subscription`, `apiKey`, `managed` or `other` for the auth mode. Omit
+identifiers and credentials. Report `available` or `unavailable` from the current
+account. If access changed after a recorded refusal and the person explicitly
+wants to try again, `retryAfterChange` permits another submission while displaying
+availability as unknown. A later refusal needs fresh evidence. The ordinary socket
+trust model applies. The owner labels these reports as host observations, keeps
+them in memory for up to five minutes and forgets them on restart. Refresh after
+an account change because the daemon cannot independently detect that change.
+These observations confer no integration authority or native worker permissions.
 
 ## Provider admission failures
 

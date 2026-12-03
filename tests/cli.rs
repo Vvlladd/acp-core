@@ -531,6 +531,41 @@ fn fixture_run(state: &Path, repo: &Path, task_id: &str) -> RunId {
 }
 
 #[test]
+fn delivery_inspection_round_trips_the_exact_target_and_refuses_stale_decisions() {
+    let state = short_dir();
+    let repo = repo_with_exclude();
+    let run = fixture_run(state.path(), repo.path(), "delivery");
+    let _daemon = Daemon::start(state.path(), repo.path());
+    let inspect = || {
+        let out = acp(state.path(), repo.path(), &["delivery-inspect", &run.to_string()]);
+        out.ok("inspect delivery through the socket");
+        serde_json::from_str::<Value>(&out.stdout).unwrap()
+    };
+    let before = inspect();
+    assert_eq!(before["target"]["runId"], json!(run));
+    assert!(before["summary"].is_null() && before["evidence"].is_null());
+    let mut target = before["target"].clone();
+    target["expectedSeq"] = json!(0);
+    let input = state.path().join("delivery.json");
+    let request = json!({
+        "action": "record",
+        "target": target,
+        "evidence": {
+            "deliveredSha": head_sha(repo.path()),
+            "provenance": "fixture",
+            "relationship": "replacement",
+            "checks": [],
+            "remaining": ["manual_qa"]
+        }
+    });
+    fs::write(&input, request.to_string()).unwrap();
+    let out = acp(state.path(), repo.path(), &["delivery", input.to_str().unwrap()]);
+    assert_ne!(out.code, Some(0));
+    assert!(out.stderr.contains("stale delivery target"), "{}", out.stderr);
+    assert_eq!(inspect(), before);
+}
+
+#[test]
 fn status_keeps_213_compatible_attempts_visible() {
     use agent_control_plane::core::types::{AttemptId, AttemptKind, AttemptStatus};
     let state = short_dir();
@@ -1667,6 +1702,166 @@ fn run_pass_loop(replace_after_preview: bool) {
 // ---------------------------------------------------------------------------
 // Team configuration — every operation goes through the running daemon
 // ---------------------------------------------------------------------------
+
+#[test]
+fn team_preflight_routes_native_checks_and_rejects_exact_account_before_work() {
+    common::with_shared_env(|| async {
+        install_fake_clis();
+        let state = short_dir();
+        let repo = repo_with_exclude();
+        fs::create_dir(repo.path().join("Fixture.xcodeproj")).expect("native project marker");
+        let _daemon = Daemon::start(state.path(), repo.path());
+        let call = |args: &[&str]| acp(state.path(), repo.path(), args);
+        let assignment = json!({"provider":"codex", "model":"gpt-6.2-sol", "effort":"high"});
+        let team =
+            json!({"version":3, "mode":"build", "name":"Fixture", "roles":{"builder":assignment}});
+        let input = state.path().join("request.json");
+        let path = input.to_str().unwrap();
+        fs::write(&input, team.to_string()).unwrap();
+        call(&["team", "set", path]).ok("save selected builder");
+
+        let initial = call(&["team", "preflight"]);
+        initial.ok("inspect selected team");
+        let report: Value = serde_json::from_str(&initial.stdout).unwrap();
+        assert_eq!(report["workers"].as_array().unwrap().len(), 1);
+        assert_eq!(report["workers"][0]["assignment"], assignment);
+        assert_eq!(report["workers"][0]["accountAvailability"], "unknown");
+        assert_eq!(report["workers"][0]["pricing"], "unknown");
+        assert_eq!(report["workers"][0]["rate"], Value::Null);
+        assert_eq!(report["verificationRoute"], "hostVerification");
+        let native = report["nativeChecks"].as_array().unwrap();
+        assert_eq!(native.len(), 5);
+        assert!(native.iter().all(|check| check["worker"] == "unknown"));
+
+        let check = |request: Value| {
+            fs::write(&input, request.to_string()).unwrap();
+            call(&["team", "preflight", path])
+        };
+        let workspace = repo.path().join("Generated.xcworkspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("contents.xcworkspacedata"), "<Workspace/>").unwrap();
+        let measured = check(json!({"hostProbe":{
+            "workspace":workspace, "packageCache":state.path(), "resultDirectory":state.path()
+        }}));
+        measured.ok("native host checks");
+        let measured: Value = serde_json::from_str(&measured.stdout).unwrap();
+        assert_eq!(measured["hostProbe"]["workspaceManifestPresent"], "passed");
+        assert_eq!(
+            measured["hostProbe"]["packageCacheWritableOutsideCheckout"],
+            "passed"
+        );
+        assert_eq!(
+            measured["hostProbe"]["resultDirectoryWritableOutsideCheckout"],
+            "passed"
+        );
+        assert_eq!(measured["nativeChecks"][0]["worker"], "unknown");
+        assert_eq!(measured["verificationRoute"], "hostVerification");
+        let missing = check(json!({"hostProbe":{
+            "workspace":repo.path().join("Missing.xcworkspace"),"resultDirectory":repo.path()
+        }}));
+        assert_eq!(missing.code, Some(1));
+        let missing: Value = serde_json::from_str(&missing.stdout).unwrap();
+        assert_eq!(missing["hostProbe"]["workspaceManifestPresent"], "failed");
+        assert_eq!(
+            missing["hostProbe"]["resultDirectoryWritableOutsideCheckout"],
+            "failed"
+        );
+        let changed = check(json!({"builderModel":"gpt-6-astra"}));
+        changed.ok("one-off model preflight");
+        let changed: Value = serde_json::from_str(&changed.stdout).unwrap();
+        assert_eq!(changed["workers"][0]["assignment"]["model"], "gpt-6-astra");
+        assert_eq!(changed["workers"][0]["pricing"], "datedEstimate");
+        assert_eq!(check(json!({"builderModel":"unsupported"})).code, Some(1));
+        let host =
+            check(json!({"hostChecks":{"simulator":"available","resultDirectory":"unavailable"}}));
+        assert_eq!(host.code, Some(1));
+        let host: Value = serde_json::from_str(&host.stdout).unwrap();
+        assert_eq!(host["nativeChecks"][0]["worker"], "unknown");
+        assert_eq!(host["nativeChecks"][0]["hostReported"], "available");
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let denied = json!({"assignment":assignment, "authMode":"subscription",
+                            "status":"unavailable", "observedAtUnix":now});
+        let mut wrong = denied.clone();
+        wrong["assignment"]["effort"] = json!("low");
+        assert_eq!(check(json!({"accounts":[denied, wrong]})).code, Some(1));
+        let mut stale = denied.clone();
+        stale["observedAtUnix"] = json!(now - 3600);
+        assert_eq!(check(json!({"accounts":[stale]})).code, Some(1));
+        call(&["team", "preflight"]).ok("invalid observations leave no partial update");
+        let blocked = check(json!({"accounts":[denied]}));
+        assert_eq!(blocked.code, Some(1));
+        let blocked: Value = serde_json::from_str(&blocked.stdout).unwrap();
+        assert_eq!(blocked["workers"][0]["issue"], "account_unavailable");
+        let refused = call(&[
+            "delegate",
+            "--role",
+            "builder",
+            "--task-id",
+            "refused",
+            "--title",
+            "Example",
+            "--file",
+            "example.txt",
+            "--accept",
+            "example exists",
+            "Write an example file",
+        ]);
+        assert_eq!(refused.code, Some(1));
+        assert!(
+            refused.stderr.contains("account_unavailable"),
+            "{}",
+            refused.stderr
+        );
+        let plan = json!({"version":1,"name":"Denied plan","items":[
+            {"kind":"work","id":"first","task":loop_task("denied-plan")}
+        ]});
+        fs::write(&input, plan.to_string()).unwrap();
+        let plan = call(&["plan", path]);
+        assert!(
+            plan.stderr.contains("account_unavailable"),
+            "{}",
+            plan.stderr
+        );
+
+        let audit_team = json!({"version":3,"mode":"audit","name":"Audit",
+                                "roles":{"reviewer":assignment}});
+        fs::write(&input, audit_team.to_string()).unwrap();
+        call(&["team", "set", path]).ok("use the same denied assignment in an audit");
+        let audit = json!({"task":loop_task("denied-audit"),
+                           "selection":{"baseRef":"HEAD","target":{"kind":"workingTree"}}});
+        fs::write(&input, audit.to_string()).unwrap();
+        let audit = call(&["audit", path]);
+        assert!(
+            audit.stderr.contains("account_unavailable"),
+            "{}",
+            audit.stderr
+        );
+        fs::write(&input, team.to_string()).unwrap();
+        call(&["team", "set", path]).ok("restore selected builder");
+        let inventory = call(&["worktree", "list"]);
+        inventory.ok("read retained trees");
+        assert_eq!(
+            serde_json::from_str::<Value>(&inventory.stdout).unwrap()["items"],
+            json!([])
+        );
+        assert!(!repo.path().join(".acp/worktrees").exists());
+
+        let mut restored = denied;
+        restored["status"] = json!("available");
+        let restored = check(json!({"accounts":[restored]}));
+        restored.ok("report access after rechecking the account");
+        let restored: Value = serde_json::from_str(&restored.stdout).unwrap();
+        assert_eq!(
+            restored["workers"][0]["accountAvailability"],
+            "reportedAvailable"
+        );
+        assert_eq!(restored["verificationRoute"], "hostVerification");
+    });
+}
 
 /// The CLI is deliberately only a transport for the daemon-owned team layer: `get`, `set`, and
 /// `roles` all require a live socket; validation and the atomic `team.json` write happen there.

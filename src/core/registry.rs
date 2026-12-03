@@ -172,6 +172,11 @@ enum TailEvent {
 /// same logs hold equal `State`s.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct State {
+    pub(super) plan_parents: HashMap<RunId, (RunId, String)>,
+    last_builder: HashMap<(RunId, LineageId), AttemptId>,
+    frozen_hash: HashMap<(RunId, AttemptId), (String, super::delivery::Frozen)>,
+    delivery_evidence: HashMap<RunId, super::delivery::Evidence>,
+    pub(super) admissions: super::preflight::AdmissionHistory,
     pub runs: HashMap<RunId, Run>,
     pub agents: HashMap<AgentId, AgentHandle>,
     pub attempts: HashMap<AttemptId, Attempt>,
@@ -236,9 +241,83 @@ pub fn reduce(s: &mut State, e: &Event) {
     let run_id = e.base.run_id;
     if let Some(run) = s.runs.get_mut(&run_id) {
         run.last_seq = run.last_seq.max(e.base.seq);
+        if let Some(summary) = &mut run.host_delivery {
+            if summary.disposition == super::delivery::Disposition::Recorded {
+                summary.stale = Some(run.last_seq) != summary.target.expected_seq.checked_add(1);
+            }
+        }
     }
 
     match &e.payload {
+        EventPayload::AttemptStarted {
+            attempt_id,
+            agent_id,
+            ..
+        } => {
+            if let Some(agent) = s
+                .agents
+                .get(agent_id)
+                .filter(|a| a.run_id == run_id && a.role == super::types::RoleName::Builder)
+            {
+                if let Some(lineage) = agent.lineage_id {
+                    s.last_builder.insert((run_id, lineage), *attempt_id);
+                }
+            }
+        }
+        EventPayload::DiffFrozen {
+            attempt_id,
+            diff_hash,
+            diff_path,
+            source_inventory_hash,
+            ..
+        } => {
+            s.frozen_hash.insert(
+                (run_id, *attempt_id),
+                (
+                    diff_hash.clone(),
+                    super::delivery::Frozen {
+                        path: diff_path.clone(),
+                        inventory: source_inventory_hash.clone(),
+                    },
+                ),
+            );
+        }
+        EventPayload::PlanItem {
+            item_id,
+            run_id: Some(child),
+            ..
+        } => {
+            s.plan_parents.insert(*child, (run_id, item_id.clone()));
+        }
+        _ => {}
+    }
+    match &e.payload {
+        EventPayload::HostDeliveryUpdated { summary, evidence } => {
+            if let Some(run) = s.runs.get_mut(&run_id) {
+                run.host_delivery = Some((**summary).clone());
+                if let Some(evidence) = evidence {
+                    s.delivery_evidence.insert(run_id, (**evidence).clone());
+                }
+                if summary.disposition != super::delivery::Disposition::Recorded {
+                    run.status = RunStatus::ExternallyClosed;
+                    run.loop_state = super::types::LoopState::Done;
+                    run.blocked_reason = None;
+                    // Run policy refuses further work. Preserve the provider session and
+                    // lineage records until a separate, confirmed retirement closes them.
+                    if let Some(plan) = s.plans.get_mut(&run_id) {
+                        use super::plan::PlanItemStatus;
+                        for item in plan.items.values_mut() {
+                            if matches!(
+                                item.status,
+                                PlanItemStatus::Started | PlanItemStatus::Pending
+                            ) {
+                                item.status = PlanItemStatus::Skipped;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         EventPayload::RunRecovered { recovery } => super::recovery::reduce(s, e, recovery),
         EventPayload::RunLeadAuthorized => {
             if let Some(execution) = s.runs.get_mut(&e.base.run_id).and_then(|r| r.execution.as_mut()) {
@@ -279,6 +358,7 @@ pub fn reduce(s: &mut State, e: &Event) {
             ..
         } => {
             s.runs.entry(run_id).or_insert_with(|| Run {
+                host_delivery: None, plan_parent_id: None, plan_item_id: None,
                 audit: None,
                 run_id,
                 repo_root: repo_root.clone(),
@@ -482,6 +562,7 @@ pub fn reduce(s: &mut State, e: &Event) {
                         spawn_budget_usd: *spawn_budget_usd,
                         result_path: None,
                         structured_valid: None,
+                        summary_repair: None,
                         structured: None,
                         violations: Vec::new(),
                         diff_path: None,
@@ -566,6 +647,7 @@ pub fn reduce(s: &mut State, e: &Event) {
             attempt_id,
             src_line,
             result_path,
+            summary_repair,
             structured_valid,
             structured,
             ..
@@ -576,6 +658,7 @@ pub fn reduce(s: &mut State, e: &Event) {
                 {
                     attempt.result_path = Some(result_path.clone());
                     attempt.structured_valid = Some(*structured_valid);
+                    attempt.summary_repair = summary_repair.clone();
                     attempt.structured = structured.clone();
                     attempt.src_line = attempt.src_line.max(*src_line);
                 }
@@ -603,6 +686,7 @@ pub fn reduce(s: &mut State, e: &Event) {
                     attempt.post_sha = post_sha.clone();
                     attempt.error = error.clone();
                     attempt.finished_at = Some(e.base.ts.clone());
+                    super::preflight::record_outcome(s, *attempt_id);
                 }
             }
         }
@@ -867,6 +951,45 @@ pub(crate) struct RetentionLineage {
 }
 
 impl Registry {
+    /// Derive relationships after replay, independent of cross-run log loading order.
+    pub fn project_run_history(&self, run: &mut Run) {
+        let state = self.state();
+        if let Some((parent, item)) = state.plan_parents.get(&run.run_id) {
+            run.plan_parent_id = Some(*parent);
+            run.plan_item_id = Some(item.clone());
+        }
+        if run.status == RunStatus::Blocked {
+            if let Some(plan) = state.plans.get(&run.run_id) {
+                let external = plan
+                    .items
+                    .iter()
+                    .filter_map(|(name, item)| {
+                        let child = self.run(&item.run_id?)?;
+                        (child.status == RunStatus::ExternallyClosed).then_some(name.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                if !external.is_empty() {
+                    run.blocked_reason = Some(format!("Externally closed items ({}) did not supply an integrated dependency. Review remaining items before superseding the plan.", external.join(", ")));
+                }
+            }
+        }
+    }
+
+    pub(super) fn delivery_inputs(
+        &self,
+        id: RunId,
+        lineage: Option<LineageId>,
+    ) -> (
+        Option<AttemptId>,
+        Option<(String, super::delivery::Frozen)>,
+        Option<super::delivery::Evidence>,
+    ) {
+        let s = self.state();
+        let attempt = lineage.and_then(|l| s.last_builder.get(&(id, l)).copied());
+        let hash = attempt.and_then(|a| s.frozen_hash.get(&(id, a)).cloned());
+        (attempt, hash, s.delivery_evidence.get(&id).cloned())
+    }
+
     /// Replays every `runs/*/events.jsonl` under `state_dir` through [`reduce`]. Takes no lock —
     /// `acp status` reads a state dir with no daemon running (design, § Process model).
     ///

@@ -592,6 +592,7 @@ fn canned_status(run: RunId, seqs: &[u64]) -> StatusOut {
     StatusOut {
         schema_version: STATUS_SCHEMA_VERSION,
         runs: vec![Run {
+            host_delivery: None, plan_parent_id: None, plan_item_id: None,
             audit: None,
             execution: None,
             run_id: run,

@@ -53,10 +53,11 @@ impl CoreHandle {
 /// Common status and subscription channels carry the event identity, so a viewer can
 /// refresh its selected exchange without broadcasting the message to every observer.
 pub(crate) fn notification_event(event: &Event) -> std::borrow::Cow<'_, Event> {
-    if matches!(event.payload, EventPayload::WorkerMessage { .. } | EventPayload::AttemptStarted { .. }
+    if matches!(event.payload, EventPayload::HostDeliveryUpdated { .. } | EventPayload::WorkerMessage { .. } | EventPayload::AttemptStarted { .. }
         | EventPayload::WorktreeCreated { delegated_task: Some(_), .. }) {
         let mut marker = event.clone();
         match &mut marker.payload {
+            EventPayload::HostDeliveryUpdated { evidence, .. } => *evidence = None,
             EventPayload::WorkerMessage { text, truncated, .. } => {
                 text.clear();
                 *truncated = true;

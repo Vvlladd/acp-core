@@ -1,7 +1,7 @@
 //! T08: `Event` serde round-trip, checked-in wire fixtures and forward compatibility
 //! (`reports/03-design.md` § Test Strategy, row `core/types.rs`).
 //!
-//! Three properties, over all 25 `EventPayload` variants (`EVENT_KINDS`):
+//! Three properties, over all `EventPayload` variants (`EVENT_KINDS`):
 //!
 //! 1. **Tag** — each variant serializes with the exact `kind` string the design fixes.
 //! 2. **Drift** — each serialized event equals a *hand-written* fixture in `EVENT_FIXTURES`. The
@@ -20,6 +20,7 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use agent_control_plane::core::delivery;
 use agent_control_plane::core::plan::{Plan, PlanItem, PlanItemKind, PlanItemStatus};
 use agent_control_plane::core::types::{
     Actor, AgentHandle, AgentId, AgentStatus, Attempt, AttemptError, AttemptId, AttemptKind,
@@ -447,7 +448,8 @@ const EVENT_FIXTURES: &str = r#"[
   {
     "seq":39, "ts":"2026-08-22T22:00:00.000Z", "runId":"11111111-1111-4111-8111-111111111111",
     "kind":"run.lead_authorized"
-  }
+  },
+  {"seq": 40, "ts": "2026-08-22T22:00:00.000Z", "runId": "11111111-1111-4111-8111-111111111111", "kind": "delivery.updated", "summary": {"disposition": "recorded", "deliveredSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "checksPassed": false, "remaining": ["review"], "target": {"repoRoot": "/repo", "runId": "11111111-1111-4111-8111-111111111111", "expectedSeq": 39, "lineageId": null, "builderAttemptId": null, "diffHash": null, "worktree": null}, "draft": null, "evidenceHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "recordedBy": "cli", "closedBy": null}, "evidence": null}
 ]"#;
 
 const VERIFIER_ATTEMPT_ID: &str = "77777777-7777-4777-8777-777777777777";
@@ -621,6 +623,7 @@ fn payloads() -> Vec<EventPayload> {
             result_path: PathBuf::from(RESULT_PATH),
             schema: "build-result".into(),
             structured_valid: true,
+            summary_repair: None,
             structured: Some(structured_build_result()),
         },
         EventPayload::AttemptCancelRequested {
@@ -822,6 +825,30 @@ fn payloads() -> Vec<EventPayload> {
         EventPayload::WorkerMessage { agent_id: agent_id(), attempt_id: attempt_id(), sender: Origin::Lead,
             followup: false, text: "Build the task".into(), truncated: false },
         EventPayload::RunLeadAuthorized,
+        EventPayload::HostDeliveryUpdated {
+            summary: Box::new(delivery::Summary {
+                stale: false,
+                disposition: delivery::Disposition::Recorded,
+                delivered_sha: "a".repeat(40),
+                checks_passed: false,
+                remaining: vec![delivery::Remaining::Review],
+                target: delivery::Target {
+                    repo_root: "/repo".into(),
+                    run_id: run_id(),
+                    expected_seq: 39,
+                    lineage_id: None,
+                    builder_attempt_id: None,
+                    diff_hash: None,
+                    worktree: None,
+                    frozen: None,
+                },
+                draft: None,
+                evidence_hash: "b".repeat(64),
+                recorded_by: "cli".into(),
+                closed_by: None,
+            }),
+            evidence: None,
+        },
     ]
 }
 
@@ -848,7 +875,7 @@ fn event(seq: usize, payload: EventPayload) -> Event {
 fn every_design_event_kind_has_exactly_one_fixture() {
     assert_eq!(
         EVENT_KINDS.len(),
-        39,
+        40,
         "all public event variants, including lead authority and worker transcripts, have wire fixtures"
     );
     let fixtures = fixtures();
@@ -1034,6 +1061,7 @@ fn attempt_round_trips_through_serde_json() {
         spawn_budget_usd: 1.5,
         result_path: Some(PathBuf::from(RESULT_PATH)),
         structured_valid: Some(false),
+        summary_repair: None,
         structured: Some(structured_build_result()),
         violations: vec![PolicyViolation {
             kind: ViolationKind::DenylistHit,

@@ -65,6 +65,9 @@ use tokio_util::sync::CancellationToken;
 #[path = "cli_entry.rs"]
 mod entry;
 
+#[path = "cli_preflight.rs"]
+mod preflight;
+
 #[path = "cli_app.rs"]
 mod app_link;
 use app_link::open_task_app;
@@ -140,6 +143,10 @@ pub struct Cli {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Cmd {
+    /// Inspect a blocked task and its recorded external delivery evidence.
+    DeliveryInspect { run_id: String },
+    /// Record or close external delivery after a separate native human decision.
+    Delivery { file: PathBuf },
     /// Guided human setup: choose workers and start a task with the configured Claude lead.
     Start,
     /// Open this exact task in the macOS app; leaves coordination in the current host.
@@ -383,6 +390,13 @@ pub enum TeamCmd {
     Set { file: PathBuf },
     /// Print the daemon's current role/provider catalog as JSON.
     Roles,
+    /// Check selected workers before delegation. An optional JSON file supplies fresh account or host observations.
+    Preflight {
+        file: Option<PathBuf>,
+        /// Route native verification to the host when worker capabilities cannot be proven.
+        #[arg(long)]
+        native: bool,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -415,7 +429,7 @@ pub enum WorktreeCmd {
         #[arg(long)]
         lineage_id: Option<String>,
     },
-    /// Preview one integrated lineage; pass its exact --confirm token to retire resumability.
+    /// Preview one eligible integrated or externally closed lineage; pass its exact --confirm token to retire resumability.
     Retire {
         run_id: String,
         /// Required only when a run has more than one eligible lineage.
@@ -492,6 +506,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
             }
         }
         Cmd::Gate(gate) => resolve_gate(repo, gate).await,
+        Cmd::DeliveryInspect { run_id } => delivery(repo, "delivery.inspect", json!({"runId":run_id})).await,
+        Cmd::Delivery { file } => delivery(repo, "delivery.decide", serde_json::from_slice(&read_external_json(&file)?)?).await,
         Cmd::ExternalVerify { file } => external_verify(repo, &file).await,
         Cmd::ExternalInventory { file } => external_inventory(repo, &file).await,
         Cmd::Team(team) => manage_team(repo, team).await,
@@ -1901,8 +1917,8 @@ struct Snapshot<'a> {
     skipped_event_lines: usize,
     incompatible_event_lines: usize,
     compatibility: &'a CompatibilitySummary,
-    runs: Vec<&'a Run>,
-    agents: Vec<&'a AgentHandle>,
+    runs: Vec<Run>,
+    agents: Vec<std::borrow::Cow<'a, AgentHandle>>,
     attempts: Vec<&'a Attempt>,
     gates: Vec<&'a Gate>,
 }
@@ -1912,9 +1928,33 @@ impl<'a> Snapshot<'a> {
         let keep = |id: RunId| run.is_none_or(|wanted| wanted == id);
         let state = registry.state();
 
-        let runs: Vec<&Run> = registry.runs().filter(|r| keep(r.run_id)).collect();
-        let mut agents: Vec<&AgentHandle> =
-            state.agents.values().filter(|a| keep(a.run_id)).collect();
+        let runs = registry
+            .runs()
+            .filter(|r| keep(r.run_id))
+            .cloned()
+            .map(|mut run| {
+                registry.project_run_history(&mut run);
+                run
+            })
+            .collect();
+        let mut agents: Vec<_> = state
+            .agents
+            .values()
+            .filter(|a| keep(a.run_id))
+            .map(|a| {
+                // Report effective access while retaining the historical session until retirement.
+                if registry.run(&a.run_id).is_some_and(|r| {
+                    r.status == agent_control_plane::core::types::RunStatus::ExternallyClosed
+                }) {
+                    let mut closed = a.clone();
+                    closed.status = agent_control_plane::core::types::AgentStatus::Closed;
+                    closed.resumable = false;
+                    std::borrow::Cow::Owned(closed)
+                } else {
+                    std::borrow::Cow::Borrowed(a)
+                }
+            })
+            .collect();
         agents.sort_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
@@ -1986,6 +2026,10 @@ impl<'a> Snapshot<'a> {
                 task = run.task.id,
                 title = run.task.title,
             )?;
+            if let Some(delivery) = &run.host_delivery {
+                writeln!(out, "  host {:?} commit={} historical={} reportedChecksPassed={} outstanding={:?}",
+                    delivery.disposition, delivery.delivered_sha, delivery.stale, delivery.checks_passed, delivery.remaining)?;
+            }
             if let Some(reason) = &run.blocked_reason {
                 writeln!(out, "  blocked: {reason}")?;
             }
@@ -2183,6 +2227,13 @@ async fn external_verify(repo: Option<&Path>, file: &Path) -> anyhow::Result<i32
     Ok(EXIT_OK)
 }
 
+async fn delivery(repo: Option<&Path>, method: &str, params: Value) -> anyhow::Result<i32> {
+    let places = Places::locate(repo).await?;
+    let mut client = Client::connect(&places.state_dir.join(SOCKET_FILE)).await?;
+    print_json(&client.call(method, params).await?)?;
+    Ok(EXIT_OK)
+}
+
 async fn external_inventory(repo: Option<&Path>, file: &Path) -> anyhow::Result<i32> {
     let places = Places::locate(repo).await?;
     let bytes = read_external_json(file)?;
@@ -2209,13 +2260,14 @@ fn read_external_json(file: &Path) -> anyhow::Result<Vec<u8>> {
 // team
 // ---------------------------------------------------------------------------
 
-/// `acp team get|set|roles` — thin clients of the daemon-owned team layer.
+/// `acp team get|set|roles|preflight` — thin clients of the daemon-owned team layer.
 ///
 /// In particular, `set` only reads and decodes the selected document locally. Validation and the
 /// atomic write both happen behind `team.set`, so this process cannot disagree with the running
 /// daemon's role catalog or overwrite a newer/corrupt file behind its back.
 async fn manage_team(repo: Option<&Path>, cmd: TeamCmd) -> anyhow::Result<i32> {
     let places = Places::locate(repo).await?;
+    let mut host_probe = None;
     let (method, params) = match &cmd {
         TeamCmd::Get => ("team.get", json!({})),
         TeamCmd::Set { file } => {
@@ -2226,6 +2278,23 @@ async fn manage_team(repo: Option<&Path>, cmd: TeamCmd) -> anyhow::Result<i32> {
             ("team.set", json!({ "team": team }))
         }
         TeamCmd::Roles => ("roles.list", json!({})),
+        TeamCmd::Preflight { file, native } => {
+            let mut request = match file {
+                Some(file) => serde_json::from_slice::<Value>(&read_external_json(file)?)
+                    .context("parsing the preflight request")?,
+                None => json!({}),
+            };
+            let fields = request.as_object_mut().context("preflight requires a JSON object")?;
+            let root = places.repo.as_ref().map_err(|err| anyhow!("{err}"))?;
+            fields.insert("repoRoot".into(), json!(root));
+            if let Some(probe) = fields.remove("hostProbe") {
+                host_probe = Some(preflight::HostProbe::parse(probe)?);
+            }
+            if *native || host_probe.is_some() {
+                fields.insert("native".into(), json!(true));
+            }
+            ("team.preflight", request)
+        }
     };
 
     let mut client = Client::connect(&places.state_dir.join(SOCKET_FILE)).await?;
@@ -2237,6 +2306,21 @@ async fn manage_team(repo: Option<&Path>, cmd: TeamCmd) -> anyhow::Result<i32> {
             None => bail!("team.get returned no `team` field"),
         },
         TeamCmd::Set { .. } | TeamCmd::Roles => print_json(&result)?,
+        TeamCmd::Preflight { .. } => {
+            if result["preflightVersion"] != 1 {
+                bail!("the connected owner returned an unsupported preflight version");
+            }
+            let mut report = result;
+            report["cliVersion"] = json!(env!("CARGO_PKG_VERSION"));
+            if let Some(probe) = host_probe {
+                let root = places.repo.as_ref().map_err(|err| anyhow!("{err}"))?;
+                probe.inspect(root, &mut report).await;
+            }
+            print_json(&report)?;
+            if report["blocked"] != false {
+                return Ok(EXIT_FAILED);
+            }
+        }
     }
     Ok(EXIT_OK)
 }
@@ -2363,21 +2447,23 @@ async fn manage_worktree(repo: Option<&Path>, command: WorktreeCmd) -> anyhow::R
         .parse::<u64>()
         .context("invalid preview token sequence; request a fresh preview")?;
     let request_id = uuid::Uuid::new_v4();
-    let result = client
-        .call(
-            "retention.retire",
-            json!({
+    let mut request = json!({
                 "requestId": request_id,
                 "runId": item["runId"],
                 "lineageId": item["lineageId"],
                 "expectedSeq": expected_seq,
                 "worktree": item["worktree"],
                 "branch": item["branch"],
-                "integratedSha": item["integratedSha"],
                 "previewToken": preview_token,
-            }),
-        )
-        .await?;
+            });
+    if item["integratedSha"].is_string() {
+        request["integratedSha"] = item["integratedSha"].clone();
+    } else {
+        for field in ["draftSha", "deliveredSha", "evidenceHash"] {
+            request[field] = item[field].clone();
+        }
+    }
+    let result = client.call("retention.retire", request).await?;
     print_json(&result)?;
     Ok(EXIT_OK)
 }
@@ -2495,6 +2581,8 @@ async fn prunable(registry: &Registry, state_dir: &Path) -> Vec<Prunable> {
     let mut out = Vec::new();
     for run in registry.runs() {
         let events = registry.events(&run.run_id, None, usize::MAX);
+        // External recovery has two distinct refs and requires its own exact confirmation.
+        if run.host_delivery.as_ref().is_some_and(|s| s.closed_by.is_some()) { continue; }
         let retired: Vec<(PathBuf, u64)> = events
             .iter()
             .filter_map(|event| match &event.payload {

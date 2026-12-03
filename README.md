@@ -44,6 +44,18 @@ and run `acp doctor --repo /absolute/path/to/your/repository` before delegating.
   decide plans and authorize one verified local commit per integration gate.
 - Run standalone advisory Swift Review using the bundled, locally sandboxed analyzer.
 
+### Changes in source since the November preview
+
+- [Check the team](docs/PROTOCOL.md#preflight-before-delegation) before delegation.
+  Add `--native` to plan which checks need the host.
+- A builder or verifier whose only schema error is a long summary can keep its
+  original result and continue after bounded shortening and full validation.
+- [Record host delivery](docs/PROTOCOL.md#record-a-separate-host-delivery) against
+  a separate local commit. A person decides closure and any later
+  [worktree retirement](docs/PROTOCOL.md#retained-worktrees-and-deliberate-cleanup) independently.
+- The matching source viewer groups plan items across restarts. Use compatible
+  readers before recording new delivery events.
+
 An existing host conversation stays the lead. Switching its model is the host's responsibility.
 The daemon has a closed provider/model catalog; MCP support does not imply compatibility with
 arbitrary providers or models. Automatic Swift checks in builder workflows and the proposed

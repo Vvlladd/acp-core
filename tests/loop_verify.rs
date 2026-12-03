@@ -274,8 +274,21 @@ fn nothing_to_run_proceeds_to_review_and_the_gate_says_so() {
 
 #[test]
 fn environment_blocked_is_recorded_without_retry_repair_or_strike() {
+    check_blocked_verifier(false);
+}
+
+#[test]
+fn shortening_a_blocked_verifier_summary_preserves_the_block_without_repeating_work() {
+    check_blocked_verifier(true);
+}
+
+fn check_blocked_verifier(long_summary: bool) {
     common::with_shared_env(|| async {
-        let world = LoopWorld::new("pass", &[("ACP_FAKE_VERIFY_SCENARIO", "verify_blocked")]);
+        let mut options = vec![("ACP_FAKE_VERIFY_SCENARIO", "verify_blocked")];
+        if long_summary {
+            options.push(("ACP_FAKE_LONG_SUMMARY", "verifier"));
+        }
+        let world = LoopWorld::new("pass", &options);
         let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
         let handle = actor.handle.clone();
         let run = handle.delegate(delegate_builder(loop_task("T65-blocked")))
@@ -289,6 +302,10 @@ fn environment_blocked_is_recorded_without_retry_repair_or_strike() {
         let events = world.events(&run);
         assert_eq!(verify_reports(&events).len(), 1);
         assert_eq!(verify_reports(&events)[0].0, VerifyStatus::Blocked);
+        if long_summary {
+            assert!(verify_reports(&events)[0].1.contains("result.original.json"));
+            assert_eq!(agents_of(&events, RoleName::Builder).len(), 1);
+        }
         assert_eq!(agents_of(&events, RoleName::Verifier).len(), 1, "no equivalent retry");
         assert!(agents_of(&events, RoleName::Reviewer).is_empty());
         assert!(strike_reasons(&events).is_empty(), "environment blockers are not builder strikes");

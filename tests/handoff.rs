@@ -48,6 +48,7 @@ fn task() -> Task {
 
 fn run() -> Run {
     Run {
+        host_delivery: None, plan_parent_id: None, plan_item_id: None,
         audit: None,
         execution: None,
         run_id: RunId::new_v4(),
@@ -129,6 +130,7 @@ fn attempt(
         spawn_budget_usd: 1.0,
         result_path,
         structured_valid: Some(true),
+        summary_repair: None,
         structured: Some(serde_json::json!({ "status": "succeeded" })),
         violations: Vec::new(),
         diff_path: None,

@@ -559,18 +559,20 @@ status that includes modified, untracked, and ignored entries. Ignored content i
 data and causes preservation, not removal. A `refs/acp/retained/<runId>/<lineageId>` ref preserves
 the commit outside the linked worktree. Only then is `worktree.retired{resumable:false}` recorded.
 
-Cleanup asks the supported macOS service for the Trash directory on the worktree's volume, chooses
-an exclusive destination there, and durably records that destination and both filesystem
-identities before the first rename. The source and destination parents are held as non-following
-directory descriptors; the leaf is checked through the source descriptor and moved with macOS's
-descriptor-relative, no-replace rename. That syscall makes destination exclusion atomic, but does
-not condition the rename on filesystem identity. ACP therefore checks the moved identity through
-the destination descriptor and, on a mismatch, attempts a no-replace restoration and reports the
-exact path it could preserve. It then reports the recovery location. No file is unlinked by ACP,
-and the result explicitly says disk space has not been reclaimed; space is reclaimed only if the
-user later empties Trash. Automated tests
-inject a private, same-filesystem no-replace destination and never touch a user's Trash. Platforms
-without a supported Trash route preserve the worktree and report that limitation.
+On macOS ACP asks Foundation to move the exact checkout to system Trash. It does
+not need to open the Trash directory for writing. First it journals a unique sibling
+name and expected recovery location. A descriptor-relative, no-replace rename stages
+the checkout there. ACP verifies the file reference and asks NSFileManager to trash
+that item, then records the returned path, including any collision rename.
+
+On refusal ACP tries to restore the same checkout without overwriting another tree.
+If interrupted during staging, retry restores the verified sibling and requires a
+fresh preview. If interrupted after the move but before saving the returned path,
+ACP accepts only the planned item with the exact recorded identity. When that fails,
+keep the Git registration and locate the named item in Trash before manual recovery.
+ACP never guesses an alternate destination or falls back to permanent deletion.
+Unsupported platforms keep the checkout. A previous refused direct move can be
+retried after a new preview validates the original checkout.
 
 The bounded cleanup receipt is stored under the daemon-owned ACP state directory, outside the
 repository and worker-controlled source. ACP refuses state layouts overlapping the repository or
@@ -595,15 +597,65 @@ path is already absent, inventory and confirmation require a bounded regular cle
 names this run/lineage's retained ref and planned Trash and Git-administration recovery paths; a
 missing, malformed, redirected, or mismatched receipt is stale and cannot authorize cleanup. A
 missing Trash item is reported as incomplete until registration retirement is durable; afterward
-it means the user emptied Trash and disk space was reclaimed. History, frozen evidence, integration events,
-the preserved ref, the recoverable Trash item, and every unrelated worktree registration remain
-intact.
+ACP returns an empty `restorePath` and `restoreAvailable: false`. The person might
+have restored or moved the item. ACP reports `diskSpaceReclaimed: false` in either
+case. The retained ref, recorded history and unrelated registrations remain intact.
+
+## Storage and diagnostics
+
+Use `--repo <root>` with these commands. Each accepts `--export <new-file>` to
+write a new owner-only JSON file and print its byte count and SHA-256. Choose a
+private directory. An export never uploads anything or grants cleanup permission.
+
+- `acp diagnostics` reads offline history. The shareable report includes supported
+  protocol versions, closed status and error counts, invalid results, shortened
+  summaries, lineage counts, gates, host dispositions and replay gaps. It excludes
+  paths, IDs, free text, raw logs, pairing links and account details. Review even
+  aggregate counts before sharing. Live host capabilities still need preflight.
+- `acp delivery-inspect <run-id>` needs the owner. Its **private** export captures
+  the target and recorded evidence, including check text when present. Copy any
+  original bundles separately through their owner.
+- `acp storage` is a **private**, read-only inventory of ACP state (including logs
+  and results), recorded worktrees and optional host artifacts. Supply an explicit
+  JSON list with `--host-manifest <file>`. A minimal example follows.
+
+```json
+[{"path":"/absolute/path/to/products","owner":"Xcode","kind":"test_product","usage":"shared"}]
+```
+
+Kinds are `log`, `result_bundle`, `test_product`, `cache` and `other`. Usage is
+`in_use`, `shared`, `superseded` or `unknown` (default). To preserve an association
+in the inventory export, add an `evidence` object with `runId`, `commit`, `check`
+and `artifactSha256`. A match compares those fields to the latest recorded delivery
+and its check text digest. The path and usage remain host assertions. A match does
+not verify external file contents, prove a pass or establish current delivery.
+
+Sizes are logical bytes from a live metadata walk. Trees can overlap, change or
+share blocks. Age uses the newest observed modification. Missing entries, skipped
+symlinks and traversal limits produce partial results. The scan accepts 128 host
+entries, limits output to 2,048 items, visits at most 250,000 entries and descends
+64 levels. Reclaimable bytes and use by other chats are unknown. Preserve evidence,
+shared products and anything still needed. Ask the owning tool for a fresh preview
+before any separately authorized cleanup, even for items marked superseded.
 
 The optional private app is another socket client. `acp app` task links do not install that app
 or transfer a host's entire conversation. Standalone `acp review` works through the public CLI
 and helper; automatic builder checks and direct lead/MCP review are still future work.
 
 ## Usage accounting
+
+The December 3, 2026 catalog uses standard short-context input, cached input and
+output estimates from the model pages for
+[gpt-6.2-sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol),
+[gpt-6.2-astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra),
+[gpt-6.1-terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra),
+[gpt-6.1-sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol),
+[gpt-6-astra](https://developers.openai.com/api/docs/models/gpt-6-astra),
+[gpt-6-sol](https://developers.openai.com/api/docs/models/gpt-6-sol),
+[gpt-6-luna](https://developers.openai.com/api/docs/models/gpt-6-luna).
+Actual charges can differ with account terms, cache writes, service tiers and context.
+The historical GPT-5 entries retain the September 11 values. Moving Claude aliases
+remain unpriced. Use provider billing records for actual charges.
 
 Persisted `TokenUsage` records use disjoint categories: `input` is fresh, uncached input and
 `cachedInput` is cache-read input. Rate-table estimates charge each category once at its own rate.
@@ -622,6 +674,10 @@ Run `acp team preflight --repo <root>` after selecting the team and before a bui
 worker plan or audit. The CLI calls the connected owner's socket-only `team.preflight`
 and checks `preflightVersion: 1`. An unsupported command or method identifies the
 component that needs updating. Version labels alone cannot establish compatibility.
+`cliVersionMatchesOwner` compares release labels. For selected Codex builders and
+verifiers, `codexWriter` compares the invoking host CLI with the measured version.
+An unknown or different version leaves writer behavior unverified. The owner can
+have a different PATH. The daemon-spawned lead has its own independent version pin.
 
 The report identifies the selection source, mode, enabled assignments, requested
 effort (absent means provider default), executable presence on the owner's PATH,

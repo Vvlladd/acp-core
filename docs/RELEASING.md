@@ -26,6 +26,17 @@ a new release ID and update the plugin's pinned installer URL/hash after verifyi
    the exact advertised hash. Update `acp-plugin`'s installer and `docs/runtime-release.json`
    together, then rerun its package and installer checks.
 
+## Optional macOS Trash acceptance
+
+Normal tests use private fixture destinations. On a Mac, run only the named ignored
+test below to exercise Foundation with a disposable checkout. It restores its own
+item, verifies the sibling registration and never empties Trash. Keep provider
+tests disabled.
+
+```sh
+cargo test --locked --lib retirement_real_macos_trash_upgrades_a_refused_v2_plan -- --ignored --nocapture
+```
+
 ## Developer ID distribution remains pending
 
 For a future trusted downloaded release, sign both executables with Developer ID Application,

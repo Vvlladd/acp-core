@@ -80,6 +80,11 @@ pub struct Evidence {
 }
 
 impl Evidence {
+    pub(super) fn matches_check(&self, commit: &str, name: &str, hash: &str) -> bool {
+        self.delivered_sha == commit && self.validate().is_ok()
+            && self.checks.iter().any(|c| c.name == name && c.artifact_sha256 == hash)
+    }
+
     fn validate(&self) -> Result<(), CoreError> {
         let sha = &self.delivered_sha;
         if sha.len() != 40

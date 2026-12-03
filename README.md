@@ -44,7 +44,7 @@ and run `acp doctor --repo /absolute/path/to/your/repository` before delegating.
   decide plans and authorize one verified local commit per integration gate.
 - Run standalone advisory Swift Review using the bundled, locally sandboxed analyzer.
 
-### Changes in source since the November preview
+### December preview (CLI 0.1.1)
 
 - [Check the team](docs/PROTOCOL.md#preflight-before-delegation) before delegation.
   Add `--native` to plan which checks need the host.
@@ -53,7 +53,9 @@ and run `acp doctor --repo /absolute/path/to/your/repository` before delegating.
 - [Record host delivery](docs/PROTOCOL.md#record-a-separate-host-delivery) against
   a separate local commit. A person decides closure and any later
   [worktree retirement](docs/PROTOCOL.md#retained-worktrees-and-deliberate-cleanup) independently.
-- The matching source viewer groups plan items across restarts. Use compatible
+- [Inspect storage or export diagnostics](docs/PROTOCOL.md#storage-and-diagnostics).
+  Worktree retirement uses system Trash and checks the returned recovery location.
+- The matching viewer groups plan items across restarts. Use compatible
   readers before recording new delivery events.
 
 An existing host conversation stays the lead. Switching its model is the host's responsibility.

@@ -314,6 +314,14 @@ async fn evidence_and_closure_are_separate_exact_replayable_decisions() {
     let _ = task.await;
     let (mut reopened, _) = actor(&tmp.path().canonicalize().unwrap());
     reopened.reconcile_intents();
+    let hash = digest(b"fixture check result");
+    let matches = |commit: &str, check: &str, sha256: &str| {
+        reopened.registry.recorded_host_check(id, commit, check, sha256)
+    };
+    assert!(matches(&sha, "tests", &hash));
+    assert!(!matches(&"a".repeat(40), "tests", &hash));
+    assert!(!matches(&sha, "build", &hash));
+    assert!(!matches(&sha, "tests", &digest(b"different")));
     let run = reopened.registry.run(&id).unwrap();
     assert_eq!(run.status, RunStatus::ExternallyClosed);
     assert_eq!(run.host_delivery.as_ref(), Some(&closed));

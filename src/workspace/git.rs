@@ -243,6 +243,9 @@ pub struct RetirementTicket {
     git_dir_ino: u64,
     #[serde(default)]
     trash_path: Option<PathBuf>,
+    // A unique sibling makes an interrupted system move discoverable without listing Trash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    system_stage: Option<uuid::Uuid>,
     #[serde(default)]
     git_quarantine_path: Option<PathBuf>,
     #[serde(default)]
@@ -865,7 +868,7 @@ async fn current_worktree_identity(
         preserved_ref: format!("refs/acp/retained/{run}/{lineage}"),
         root_dev: root.dev(), root_ino: root.ino(), git_file, common_dir: common,
         git_admin_name, git_dir_dev, git_dir_ino,
-        trash_path: None, git_quarantine_path: None, registration_retired: false,
+        trash_path: None, system_stage: None, git_quarantine_path: None, registration_retired: false,
     })
 }
 
@@ -1108,116 +1111,7 @@ pub struct RetirementResult {
     pub disk_space_reclaimed: bool,
 }
 
-#[cfg(target_os = "macos")]
-fn system_trash_destination(source: &Path, leaf: &OsStr) -> Result<PathBuf, GitError> {
-    use std::ffi::{c_char, c_void, CStr};
-
-    type Id = *mut c_void;
-    type Sel = *mut c_void;
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> Id;
-        fn sel_registerName(name: *const c_char) -> Sel;
-        fn objc_msgSend();
-    }
-    #[link(name = "Foundation", kind = "framework")]
-    unsafe extern "C" {}
-
-    unsafe fn class(name: &'static [u8]) -> Id {
-        unsafe { objc_getClass(name.as_ptr().cast()) }
-    }
-    unsafe fn sel(name: &'static [u8]) -> Sel {
-        unsafe { sel_registerName(name.as_ptr().cast()) }
-    }
-    unsafe fn send0(receiver: Id, selector: Sel) -> Id {
-        let call: unsafe extern "C" fn(Id, Sel) -> Id =
-            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-        unsafe { call(receiver, selector) }
-    }
-    unsafe fn send_url(receiver: Id, selector: Sel, path: *const c_char, len: usize) -> Id {
-        let call: unsafe extern "C" fn(Id, Sel, *const c_char, bool, Id) -> Id =
-            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-        unsafe { call(receiver, selector, path, len != 0, std::ptr::null_mut()) }
-    }
-    unsafe fn send_directory(receiver: Id, selector: Sel, appropriate: Id, error: *mut Id) -> Id {
-        let call: unsafe extern "C" fn(Id, Sel, usize, usize, Id, bool, *mut Id) -> Id =
-            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-        // NSTrashDirectory (102), NSUserDomainMask (1). With an appropriate URL Foundation
-        // returns the Trash directory on the source volume.
-        unsafe { call(receiver, selector, 102, 1, appropriate, true, error) }
-    }
-    unsafe fn send_cstr(receiver: Id, selector: Sel) -> *const c_char {
-        let call: unsafe extern "C" fn(Id, Sel) -> *const c_char =
-            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-        unsafe { call(receiver, selector) }
-    }
-
-    let raw = CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| retirement_invalid("the worktree path contains a NUL byte"))?;
-    // SAFETY: Foundation objects remain alive inside this autorelease pool and all selectors have
-    // the documented signatures used below. NSURL's filesystem-representation initializer keeps
-    // non-UTF-8 POSIX paths intact.
-    unsafe {
-        let pool = send0(class(b"NSAutoreleasePool\0"), sel(b"new\0"));
-        let url_class = class(b"NSURL\0");
-        let url = send_url(
-            url_class,
-            sel(b"fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:\0"),
-            raw.as_ptr(),
-            raw.as_bytes().len(),
-        );
-        let manager = send0(class(b"NSFileManager\0"), sel(b"defaultManager\0"));
-        let mut error: Id = std::ptr::null_mut();
-        let trash = send_directory(
-            manager,
-            sel(b"URLForDirectory:inDomain:appropriateForURL:create:error:\0"),
-            url,
-            &mut error,
-        );
-        if trash.is_null() {
-            let detail = if error.is_null() {
-                "the system Trash service declined the move".to_string()
-            } else {
-                let description = send0(error, sel(b"localizedDescription\0"));
-                let bytes = send_cstr(description, sel(b"UTF8String\0"));
-                if bytes.is_null() {
-                    "the system Trash service declined the move".to_string()
-                } else {
-                    CStr::from_ptr(bytes)
-                        .to_string_lossy()
-                        .chars()
-                        .take(512)
-                        .collect()
-                }
-            };
-            let _: () = {
-                let call: unsafe extern "C" fn(Id, Sel) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                call(pool, sel(b"drain\0"));
-            };
-            return Err(retirement_invalid(format!(
-                "the worktree was preserved because {detail}"
-            )));
-        }
-        let bytes = send_cstr(trash, sel(b"fileSystemRepresentation\0"));
-        if bytes.is_null() {
-            return Err(retirement_invalid(
-                "the Trash service returned no recoverable path",
-            ));
-        }
-        let destination =
-            PathBuf::from(OsStr::from_bytes(CStr::from_ptr(bytes).to_bytes())).join(leaf);
-        let call: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const ());
-        call(pool, sel(b"drain\0"));
-        Ok(destination)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn system_trash_destination(_source: &Path, _leaf: &OsStr) -> Result<PathBuf, GitError> {
-    Err(retirement_invalid(
-        "this platform has no supported ACP Trash handoff; the worktree was preserved",
-    ))
-}
+mod system_trash;
 
 fn open_bound_directory(path: &Path, op: &'static str) -> Result<OwnedFd, GitError> {
     let canonical = std::fs::canonicalize(path).map_err(|source| GitError::Io { op, source })?;
@@ -1447,7 +1341,7 @@ fn move_directory_no_replace(
     Ok(())
 }
 
-fn move_to_fixture_trash(
+fn move_bound_tree(
     source: &Path,
     destination: &Path,
     expected_dev: u64,
@@ -1536,7 +1430,7 @@ pub async fn quarantine_and_remove_worktree(
     checked_sha("retirement_remove", integrated_sha)?;
     let resolved_common = common_dir(repo).await?;
     validate_store_layout(store, repo, &resolved_common).await?;
-    let public_exists = tokio::fs::symlink_metadata(worktree).await.is_ok();
+    let public_exists = system_trash::present(worktree)?;
     if public_exists {
         let mut ticket = ticket
             .ok_or_else(|| retirement_invalid("cleanup lost its validated filesystem identity"))?;
@@ -1584,29 +1478,16 @@ pub async fn quarantine_and_remove_worktree(
                 "the recorded path was reused after its ACP tree moved to Trash",
             ));
         }
-        if ticket.trash_path.is_none() {
-            let injected = injected_trash_destination();
-            let fixture_trash = fixture_trash.or(injected.as_deref());
-            let leaf = format!(
-                "acp-{run}-{lineage}-{}-{}",
-                ticket.root_dev, ticket.root_ino
-            );
-            ticket.trash_path = Some(if let Some(destination) = fixture_trash {
-                destination.to_path_buf()
-            } else {
-                system_trash_destination(worktree, OsStr::new(&leaf))?
-            });
-            ticket.git_quarantine_path =
-                Some(registration_recovery_path(&resolved_common, run, lineage));
-        }
-        // Both recovery locations and the bound identities are durable before either directory
-        // moves. A restart can therefore find the tree even if the process dies on the next line.
-        save_retirement_identity(store, run, lineage, &ticket).await?;
-        let destination = ticket
-            .trash_path
-            .clone()
-            .expect("planned Trash destination");
-        move_to_fixture_trash(worktree, &destination, ticket.root_dev, ticket.root_ino)?;
+        ticket.git_quarantine_path = Some(registration_recovery_path(&resolved_common, run, lineage));
+        let injected = injected_trash_destination();
+        let destination = if let Some(path) = fixture_trash.or(injected.as_deref()) {
+            ticket.trash_path = Some(path.to_path_buf());
+            save_retirement_identity(store, run, lineage, &ticket).await?;
+            move_bound_tree(worktree, path, ticket.root_dev, ticket.root_ino)?;
+            path.to_path_buf()
+        } else {
+            system_trash::handoff(worktree, store, run, lineage, &mut ticket).await?
+        };
         let moved = tokio::fs::metadata(&destination)
             .await
             .map_err(|source| GitError::Io {
@@ -1639,11 +1520,12 @@ pub async fn quarantine_and_remove_worktree(
     let destination = durable.trash_path.clone().ok_or_else(|| retirement_invalid(
         "cleanup stopped before the recoverable Trash location was recorded; the tree was preserved",
     ))?;
-    if tokio::fs::symlink_metadata(worktree).await.is_ok() {
+    if system_trash::present(worktree)? {
         return Err(retirement_invalid(
             "the retired path has been reused; no new tree was inspected or removed",
         ));
     }
+    system_trash::recover_interruption(worktree, &durable, &destination)?;
     let root = match tokio::fs::symlink_metadata(&destination).await {
         Ok(root) => root,
         Err(source)
@@ -1657,8 +1539,9 @@ pub async fn quarantine_and_remove_worktree(
             }
             return Ok(RetirementResult {
                 preserved_ref: durable.preserved_ref,
-                restore_path: destination,
-                disk_space_reclaimed: true,
+                // A person may have restored or moved the item. Absence cannot measure savings.
+                restore_path: PathBuf::new(),
+                disk_space_reclaimed: false,
             });
         }
         Err(source) => {
@@ -1715,7 +1598,7 @@ pub async fn quarantine_and_remove_worktree(
         ));
     }
     if !durable.registration_retired {
-        if tokio::fs::symlink_metadata(&git_dir).await.is_ok() {
+        if system_trash::present(&git_dir)? {
             let admin = tokio::fs::metadata(&git_dir)
                 .await
                 .map_err(|source| GitError::Io {
@@ -1727,7 +1610,7 @@ pub async fn quarantine_and_remove_worktree(
                     "the Git registration was substituted; it was preserved",
                 ));
             }
-            if tokio::fs::symlink_metadata(worktree).await.is_ok() {
+            if system_trash::present(worktree)? {
                 return Err(retirement_invalid(
                     "the retired path was reused; its registration was preserved",
                 ));
@@ -1768,10 +1651,11 @@ pub async fn quarantine_and_remove_worktree(
                 "the quarantined Git registration has the wrong identity",
             ));
         }
+        durable.system_stage = None;
         durable.registration_retired = true;
         save_retirement_identity(store, run, lineage, &durable).await?;
     }
-    if tokio::fs::symlink_metadata(&git_dir).await.is_ok() {
+    if system_trash::present(&git_dir)? {
         return Err(retirement_invalid(
             "the target Git registration still exists",
         ));
@@ -4592,6 +4476,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retirement_system_refusal_and_interruption_preserve_the_exact_tree() {
+        let (dir, repo, sha) = retirement_repo();
+        let store = dir.path().join("state");
+        let branch = "acp/run/lineage";
+        let tree = repo.join(".acp/worktrees/run/lineage");
+        add_retirement_worktree(&repo, &tree, branch, &sha);
+        let mut ticket = prepare_retirement(&repo, &tree, &sha, branch, &store, "run", "lineage")
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4();
+        let stage = system_trash::staged_path(&tree, id);
+        let destination = dir.path().join("planned");
+        ticket.system_stage = Some(id);
+        ticket.trash_path = Some(destination.clone());
+        ticket.git_quarantine_path = Some(registration_recovery_path(
+            &ticket.common_dir,
+            "run",
+            "lineage",
+        ));
+        save_retirement_identity(&store, "run", "lineage", &ticket)
+            .await
+            .unwrap();
+        let err = system_trash::move_via(&tree, &stage, &ticket, |_, _| {
+            Err(retirement_invalid("fixture OS refusal"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("fixture OS refusal"));
+        assert!(tree.join("tracked.txt").exists());
+        assert!(!stage.exists());
+        std::fs::rename(&tree, &stage).unwrap();
+        let resume = || {
+            quarantine_and_remove_worktree(
+                &repo,
+                &tree,
+                &sha,
+                &store,
+                branch,
+                RetirementTarget::new("run", "lineage"),
+                None,
+            )
+        };
+        assert!(resume().await.unwrap_err().to_string().contains("Restored"));
+        verify_closed_worktree(&repo, &tree, &store, "run", "lineage")
+            .await
+            .unwrap();
+        std::fs::rename(&tree, &destination).unwrap();
+        std::fs::create_dir(&stage).unwrap();
+        assert!(resume().await.is_err());
+        assert!(stage.exists() && !tree.exists());
+        std::fs::remove_dir(&stage).unwrap();
+        let result = resume().await.unwrap();
+        assert_eq!(result.restore_path, destination);
+        assert!(!result.disk_space_reclaimed);
+        assert_eq!(
+            resolve_ref(&repo, &result.preserved_ref).await.unwrap(),
+            sha
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "moves one synthetic worktree to the real macOS Trash and restores that exact fixture"]
+    async fn retirement_real_macos_trash_upgrades_a_refused_v2_plan() {
+        assert!(injected_trash_destination().is_none());
+        let (dir, repo, sha) = retirement_repo();
+        let store = dir.path().join("state");
+        let tree = repo.join(".acp/worktrees/run/lineage");
+        let branch = "acp/run/lineage";
+        add_retirement_worktree(&repo, &tree, branch, &sha);
+        let sibling = repo.join(".acp/worktrees/run/sibling");
+        add_retirement_worktree(&repo, &sibling, "acp/run/sibling", &sha);
+        let mut ticket = prepare_retirement(&repo, &tree, &sha, branch, &store, "run", "lineage")
+            .await
+            .unwrap();
+        ticket.trash_path = Some(dir.path().join("old-refused-destination"));
+        ticket.git_quarantine_path = Some(registration_recovery_path(
+            &ticket.common_dir,
+            "run",
+            "lineage",
+        ));
+        save_retirement_identity(&store, "run", "lineage", &ticket)
+            .await
+            .unwrap();
+        let retry = prepare_retirement(&repo, &tree, &sha, branch, &store, "run", "lineage")
+            .await
+            .unwrap();
+        let retire = |ticket| {
+            quarantine_and_remove_worktree(
+                &repo,
+                &tree,
+                &sha,
+                &store,
+                branch,
+                RetirementTarget::new("run", "lineage"),
+                ticket,
+            )
+        };
+        let result = retire(Some(retry)).await.unwrap();
+        eprintln!(
+            "Disposable system Trash item {}",
+            result.restore_path.display()
+        );
+        assert!(!tree.exists());
+        assert_ne!(Some(&result.restore_path), ticket.trash_path.as_ref());
+        assert_eq!(result, retire(None).await.unwrap());
+        assert!(!result.disk_space_reclaimed);
+        assert_eq!(
+            resolve_ref(&repo, &result.preserved_ref).await.unwrap(),
+            sha
+        );
+        let receipt = load_retirement_identity(&store, "run", "lineage")
+            .await
+            .unwrap();
+        assert!(receipt.registration_retired && receipt.system_stage.is_none());
+        assert_eq!(receipt.trash_path.as_ref(), Some(&result.restore_path));
+        assert!(!derived_git_dir(&ticket.common_dir, &ticket)
+            .unwrap()
+            .exists());
+        assert_eq!(head_sha(&sibling).await.unwrap(), sha);
+        let m = std::fs::symlink_metadata(&result.restore_path).unwrap();
+        assert_eq!((m.dev(), m.ino()), (ticket.root_dev, ticket.root_ino));
+        let restored = dir.path().join("restored");
+        std::fs::rename(&result.restore_path, &restored)
+            .expect("restore only the disposable test item");
+        assert_eq!(
+            std::fs::read_to_string(restored.join("tracked.txt")).unwrap(),
+            "recorded\n"
+        );
+    }
+
+    #[tokio::test]
     async fn retirement_moves_to_fixture_trash_preserves_fd_and_only_deregisters_target() {
         let (dir, repo, sha) = retirement_repo();
         let store = dir.path().join("state");
@@ -4704,7 +4719,7 @@ mod tests {
             save_retirement_identity(&store, "run", name, &ticket)
                 .await
                 .expect("persist plan before move");
-            move_to_fixture_trash(&worktree, &destination, ticket.root_dev, ticket.root_ino)
+            move_bound_tree(&worktree, &destination, ticket.root_dev, ticket.root_ino)
                 .expect("simulate process death after tree move");
             if registration_already_moved {
                 let journal = registration_run_dir(&ticket.common_dir, "run", true)
@@ -4774,7 +4789,8 @@ mod tests {
         )
         .await
         .expect("completed handoff distinguishes an emptied Trash item");
-        assert!(repeated.disk_space_reclaimed);
+        assert!(!repeated.disk_space_reclaimed);
+        assert!(repeated.restore_path.as_os_str().is_empty());
     }
 
     #[tokio::test]
@@ -4855,7 +4871,7 @@ mod tests {
         save_retirement_identity(&store, "run", "legacy", &ticket)
             .await
             .expect("persist old receipt");
-        move_to_fixture_trash(&worktree, &destination, ticket.root_dev, ticket.root_ino)
+        move_bound_tree(&worktree, &destination, ticket.root_dev, ticket.root_ino)
             .expect("simulate old interruption after tree move");
 
         let error = quarantine_and_remove_worktree(

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "ratesUpdated": "2026-09-11",
+  "ratesUpdated": "2026-12-03",
   "gates": {
     "allowAgentApprove": false
   },
@@ -88,6 +88,36 @@
       "inputPerMTokUsd": 0.2,
       "cachedInputPerMTokUsd": 0.02,
       "outputPerMTokUsd": 1.2
+    },
+    "gpt-6.2-sol": {
+      "inputPerMTokUsd": 2,
+      "cachedInputPerMTokUsd": 0.1,
+      "outputPerMTokUsd": 10
+    },
+    "gpt-6.2-astra": {
+      "inputPerMTokUsd": 8,
+      "cachedInputPerMTokUsd": 0.4,
+      "outputPerMTokUsd": 40
+    },
+    "gpt-6.1-sol": {
+      "inputPerMTokUsd": 2,
+      "cachedInputPerMTokUsd": 0.1,
+      "outputPerMTokUsd": 10
+    },
+    "gpt-6.1-terra": {
+      "inputPerMTokUsd": 1,
+      "cachedInputPerMTokUsd": 0.05,
+      "outputPerMTokUsd": 5
+    },
+    "gpt-6-sol": {
+      "inputPerMTokUsd": 2,
+      "cachedInputPerMTokUsd": 0.2,
+      "outputPerMTokUsd": 10
+    },
+    "gpt-6-luna": {
+      "inputPerMTokUsd": 0.1,
+      "cachedInputPerMTokUsd": 0.01,
+      "outputPerMTokUsd": 0.5
     }
   },
   "roles": {

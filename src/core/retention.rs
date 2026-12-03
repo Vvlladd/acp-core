@@ -98,6 +98,8 @@ pub struct Outcome {
     pub worktree: PathBuf,
     pub preserved_ref: String,
     pub restore_path: PathBuf,
+    #[serde(default)]
+    pub restore_available: bool,
     pub disk_space_reclaimed: bool,
     pub removed: bool,
     pub already_retired: bool,
@@ -699,6 +701,7 @@ impl Core {
                 run_id: request.run_id,
                 lineage_id: request.lineage_id,
                 worktree: request.worktree,
+                restore_available: restore_path.as_ref().is_some_and(|path| !path.as_os_str().is_empty()),
                 restore_path: restore_path.unwrap_or_default(),
                 preserved_ref,
                 disk_space_reclaimed,

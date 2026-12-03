@@ -542,6 +542,9 @@ fn delivery_inspection_round_trips_the_exact_target_and_refuses_stale_decisions(
         serde_json::from_str::<Value>(&out.stdout).unwrap()
     };
     let before = inspect();
+    let export = state.path().join("private-evidence.json");
+    acp(state.path(), repo.path(), &["delivery-inspect", &run.to_string(), "--export", export.to_str().unwrap()]).ok("export delivery");
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(export).unwrap()).unwrap(), before);
     assert_eq!(before["target"]["runId"], json!(run));
     assert!(before["summary"].is_null() && before["evidence"].is_null());
     let mut target = before["target"].clone();
@@ -1726,8 +1729,10 @@ fn team_preflight_routes_native_checks_and_rejects_exact_account_before_work() {
         assert_eq!(report["workers"].as_array().unwrap().len(), 1);
         assert_eq!(report["workers"][0]["assignment"], assignment);
         assert_eq!(report["workers"][0]["accountAvailability"], "unknown");
-        assert_eq!(report["workers"][0]["pricing"], "unknown");
-        assert_eq!(report["workers"][0]["rate"], Value::Null);
+        assert_eq!(report["workers"][0]["pricing"], "datedEstimate");
+        assert!(report["workers"][0]["rate"].is_object());
+        assert_eq!(report["cliVersionMatchesOwner"], true);
+        assert_eq!(report["codexWriter"]["measuredVersion"], "0.132.0");
         assert_eq!(report["verificationRoute"], "hostVerification");
         let native = report["nativeChecks"].as_array().unwrap();
         assert_eq!(native.len(), 5);
@@ -3316,4 +3321,89 @@ fn gc_preserves_a_new_worktree_at_a_retired_worktrees_original_path() {
     assert!(closed.join(".git").is_file() && !destination.exists(), "cleanup took the replacement checkout: {}", result.stdout);
     assert_eq!(fs::read(closed.join(".git")).unwrap(), new_registration);
     assert!(original.is_dir() && open.is_dir());
+}
+
+#[test]
+fn offline_diagnostics_export_only_counts_and_never_replace_a_file() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let state = short_dir();
+    let repo = repo_with_exclude();
+    let run = fixture_run(state.path(), repo.path(), "private-company-task");
+    let file = state.path().join("report.json");
+    let export = || {
+        acp(
+            state.path(),
+            repo.path(),
+            &["diagnostics", "--export", file.to_str().unwrap()],
+        )
+    };
+    let out = export();
+    out.ok("offline diagnostics");
+    let bytes = fs::read(&file).unwrap();
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let receipt: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(receipt["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report["lineages"]["open"], 1);
+    assert_eq!(report["scope"], "offlineHistory");
+    let text = report.to_string();
+    for secret in [
+        "private-company-task",
+        &run.to_string(),
+        repo.path().to_str().unwrap(),
+        state.path().to_str().unwrap(),
+    ] {
+        assert!(!text.contains(secret));
+    }
+    assert_ne!(export().code, Some(0));
+    assert_eq!(fs::read(file).unwrap(), bytes);
+}
+
+#[test]
+fn storage_reports_host_ownership_skips_links_and_preserves_shared_products() {
+    let state = short_dir();
+    let repo = repo_with_exclude();
+    let run = fixture_run(state.path(), repo.path(), "storage");
+    let products = repo.path().join("products");
+    fs::create_dir(&products).unwrap();
+    fs::write(products.join("keep"), b"abc").unwrap();
+    std::os::unix::fs::symlink(state.path(), products.join("link")).unwrap();
+    let file = repo.path().join("manifest.json");
+    let input = json!([{"path":products,"owner":"host","kind":"test_product","usage":"shared",
+        "evidence":{"runId":run,"commit":"0".repeat(40),"check":"tests","artifactSha256":"0".repeat(64)}}]);
+    fs::write(&file, input.to_string()).unwrap();
+    let out = acp(
+        state.path(),
+        repo.path(),
+        &["storage", "--host-manifest", file.to_str().unwrap()],
+    );
+    out.ok("storage inventory");
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["cleanupPerformed"], false);
+    assert!(report["reclaimableBytes"].is_null());
+    let item = &report["items"][0];
+    assert_eq!(item["matchesRecordedCheck"], false);
+    assert_eq!(item["reportedUsage"], "shared");
+    assert_eq!(item["size"]["logicalBytesObserved"], 3);
+    assert_eq!(item["size"]["partial"], true);
+    assert_eq!(report["items"][2]["runId"], json!(run));
+    assert_eq!(fs::read(products.join("keep")).unwrap(), b"abc");
+    fs::write(
+        &file,
+        json!([{"path":"/tmp/..","kind":"cache","owner":"host"}]).to_string(),
+    )
+    .unwrap();
+    assert_ne!(
+        acp(
+            state.path(),
+            repo.path(),
+            &["storage", "--host-manifest", file.to_str().unwrap()]
+        )
+        .code,
+        Some(0)
+    );
 }

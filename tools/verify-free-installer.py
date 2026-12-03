@@ -6,7 +6,9 @@ parser.add_argument("plugin_repo",type=Path)
 parser.add_argument("archive",type=Path)
 args=parser.parse_args()
 repo=args.plugin_repo.resolve();archive=args.archive.resolve()
-release=json.loads((repo/"docs/runtime-release.json").read_text())["releaseId"]
+pin=json.loads((repo/"docs/runtime-release.json").read_text())
+release=pin["releaseId"]
+expected_cli="acp "+release.split("-preview.",1)[0]
 observed=[]
 def call(root,asset=archive,ok=True):
  r=subprocess.run(['/bin/bash',str(repo/'scripts/install-runtime.sh'),'--archive',str(asset),'--install-root',str(root)],text=True,capture_output=True)
@@ -19,7 +21,11 @@ with tempfile.TemporaryDirectory(prefix='acp-public-install-',dir='/private/tmp'
  check=subprocess.run(['shasum','-a','256','-c','SHA256SUMS.txt'],cwd=dest,capture_output=True,text=True)
  assert check.returncode==0
  original=hashlib.sha256((dest/'acp').read_bytes()).hexdigest()
- assert subprocess.check_output([str(dest/'acp'),'--version'],text=True).strip()=='acp 0.1.0'
+ metadata=json.loads((dest/'RELEASE.json').read_text())
+ assert metadata['releaseId']==release
+ assert metadata['sourceRevision']==pin['sourceRevision']
+ assert metadata['cliVersion']==expected_cli
+ assert subprocess.check_output([str(dest/'acp'),'--version'],text=True).strip()==expected_cli
  assert subprocess.check_output([str(dest/'acp-swift-checks'),'--version'],text=True).strip()=='1.0.0-swiftsyntax603.0.1'
  observed.append('positive: spaces in destination, full checksums, executable modes, CLI/helper version smoke')
  r=call(install,ok=False);assert 'already exists' in r.stderr

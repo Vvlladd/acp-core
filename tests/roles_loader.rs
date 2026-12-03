@@ -539,3 +539,14 @@ fn a_model_effort_outside_the_providers_list_is_rejected() {
         "{err}"
     );
 }
+
+#[test]
+fn active_codex_catalog_has_all_three_dated_estimates() {
+    let catalog: Value = serde_json::from_str(&read_repo(ROLES_JSON)).unwrap();
+    for model in catalog["providers"]["codex"]["models"].as_array().unwrap() {
+        let rate = &catalog["rates"][model.as_str().unwrap()];
+        for key in ["inputPerMTokUsd", "cachedInputPerMTokUsd", "outputPerMTokUsd"] {
+            assert!(rate[key].as_f64().is_some_and(|n| n > 0.0), "{model} {key}");
+        }
+    }
+}

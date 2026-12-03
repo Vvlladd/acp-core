@@ -951,6 +951,11 @@ pub(crate) struct RetentionLineage {
 }
 
 impl Registry {
+    /// Compare an explicitly supplied host artifact reference with the latest recorded check.
+    pub fn recorded_host_check(&self, id: RunId, commit: &str, check: &str, digest: &str) -> bool {
+        self.state.delivery_evidence.get(&id).is_some_and(|e| e.matches_check(commit, check, digest))
+    }
+
     /// Derive relationships after replay, independent of cross-run log loading order.
     pub fn project_run_history(&self, run: &mut Run) {
         let state = self.state();

@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 revision="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || printf local)"
-destination="$HOME/Library/Application Support/ACP/runtimes/source-0.1.0-$revision"
+destination="$HOME/Library/Application Support/ACP/runtimes/source-0.1.1-$revision"
 fail() { printf 'ACP source install: %s\n' "$*" >&2; exit 1; }
 while [ "$#" -gt 0 ]; do
     case "$1" in

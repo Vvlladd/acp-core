@@ -65,6 +65,9 @@ use tokio_util::sync::CancellationToken;
 #[path = "cli_entry.rs"]
 mod entry;
 
+#[path = "cli_reports.rs"]
+mod reports;
+
 #[path = "cli_preflight.rs"]
 mod preflight;
 
@@ -144,7 +147,27 @@ pub struct Cli {
 #[derive(clap::Subcommand, Debug)]
 pub enum Cmd {
     /// Inspect a blocked task and its recorded external delivery evidence.
-    DeliveryInspect { run_id: String },
+    DeliveryInspect {
+        run_id: String,
+        /// Save the private evidence and target to a new owner-only JSON file.
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Local logical sizes and preservation reasons. Never removes files.
+    Storage {
+        /// Optional JSON list of explicitly selected host artifacts.
+        #[arg(long)]
+        host_manifest: Option<PathBuf>,
+        /// Save this private inventory and any supplied evidence links to a new owner-only file.
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Redacted aggregate diagnostics from recorded history. No prompts, paths or IDs.
+    Diagnostics {
+        /// Save to a new owner-only JSON file instead of stdout.
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
     /// Record or close external delivery after a separate native human decision.
     Delivery { file: PathBuf },
     /// Guided human setup: choose workers and start a task with the configured Claude lead.
@@ -506,7 +529,14 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
             }
         }
         Cmd::Gate(gate) => resolve_gate(repo, gate).await,
-        Cmd::DeliveryInspect { run_id } => delivery(repo, "delivery.inspect", json!({"runId":run_id})).await,
+        Cmd::Storage { host_manifest, export } => reports::storage(repo, host_manifest.as_deref(), export.as_deref()).await,
+        Cmd::Diagnostics { export } => reports::diagnostics(repo, export.as_deref()).await,
+        Cmd::DeliveryInspect { run_id, export } => {
+            let places = Places::locate(repo).await?;
+            let mut client = Client::connect(&places.state_dir.join(SOCKET_FILE)).await?;
+            let view = client.call("delivery.inspect", json!({"runId":run_id})).await?;
+            reports::output(&view, export.as_deref())
+        }
         Cmd::Delivery { file } => delivery(repo, "delivery.decide", serde_json::from_slice(&read_external_json(&file)?)?).await,
         Cmd::ExternalVerify { file } => external_verify(repo, &file).await,
         Cmd::ExternalInventory { file } => external_inventory(repo, &file).await,
@@ -2312,6 +2342,30 @@ async fn manage_team(repo: Option<&Path>, cmd: TeamCmd) -> anyhow::Result<i32> {
             }
             let mut report = result;
             report["cliVersion"] = json!(env!("CARGO_PKG_VERSION"));
+            report["cliVersionMatchesOwner"] = json!(report["ownerVersion"] == report["cliVersion"]);
+            let uses_codex_writer = report["workers"].as_array().is_some_and(|workers| {
+                workers.iter().any(|w| {
+                    matches!(w["role"].as_str(), Some("builder" | "verifier"))
+                        && w["assignment"]["provider"] == "codex"
+                })
+            });
+            if uses_codex_writer {
+                let observed = match find_on_path("codex") {
+                    Some(bin) => probe_version(&bin).await.and_then(|line| {
+                        let version = line.strip_prefix("codex-cli ")?;
+                        (version.len() <= 64 && version.starts_with(|c: char| c.is_ascii_digit())
+                            && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)))
+                            .then(|| version.to_owned())
+                    }),
+                    None => None,
+                };
+                report["codexWriter"] = json!({
+                    "measuredVersion": SANDBOX_VERIFIED_VERSION,
+                    "hostVersion": observed,
+                    "hostVersionMatchesMeasurement": observed.as_deref().map(|v| v == SANDBOX_VERIFIED_VERSION),
+                    "scope": "Host CLI only. Check the running owner's installation before relying on a writer."
+                });
+            }
             if let Some(probe) = host_probe {
                 let root = places.repo.as_ref().map_err(|err| anyhow!("{err}"))?;
                 probe.inspect(root, &mut report).await;
@@ -3009,6 +3063,9 @@ async fn probe_version(bin: &Path) -> Option<String> {
     .await
     .ok()?
     .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let first = text.lines().next()?.trim();
     (!first.is_empty()).then(|| first.to_string())

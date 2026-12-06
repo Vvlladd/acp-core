@@ -1354,3 +1354,45 @@ fn a_sandboxed_codex_plan_with_a_disagreeing_dash_s_is_refused() {
         .expect_err("-s and -c sandbox_mode must agree");
     assert_eq!(err.code, PolicyCode::SandboxMissing);
 }
+
+#[test]
+fn claude_review_rejects_wider_tools_and_duplicate_flags_at_spawn() {
+    let fx = Fixture::new();
+    let plan = fx.claude_read_only_plan();
+    let ctx = ArgvCtx {
+        role: RoleName::Reviewer,
+        prompt_index: ClaudeAdapter.prompt_index(&plan),
+        ..fx.ctx_for(ProviderName::Claude, false)
+    };
+    assert_safe_argv(plan.clone(), &ctx).expect("the real restricted reviewer is accepted");
+    for (flag, value) in [
+        ("--tools", "Bash"),
+        ("--allowedTools", "Write"),
+        ("--permission-mode", "acceptEdits"),
+        ("--settings", "{}"),
+        ("--mcp-config", r#"{"mcpServers":{"other":{}}}"#),
+    ] {
+        let mut forged = plan.clone();
+        let index = index_of(&forged.argv, flag);
+        forged.argv[index + 1] = value.into();
+        assert_eq!(
+            assert_safe_argv(forged, &ctx).unwrap_err().code,
+            PolicyCode::UnsafeArgv
+        );
+        let mut duplicate = plan.clone();
+        duplicate.argv.extend([flag.to_string(), value.to_string()]);
+        assert_eq!(
+            assert_safe_argv(duplicate, &ctx).unwrap_err().code,
+            PolicyCode::UnsafeArgv
+        );
+    }
+    let mut forged = plan;
+    let index = index_of(&forged.argv, "--agents");
+    let mut inline: Value = serde_json::from_str(&forged.argv[index + 1]).unwrap();
+    inline["reviewer"]["tools"] = json!(["Read", "Write"]);
+    forged.argv[index + 1] = inline.to_string();
+    assert_eq!(
+        assert_safe_argv(forged, &ctx).unwrap_err().code,
+        PolicyCode::UnsafeArgv
+    );
+}

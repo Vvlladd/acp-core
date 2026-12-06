@@ -3234,7 +3234,14 @@ impl Core {
             .map_err(|err| PolicyError::new(PolicyCode::UnknownRole, err.to_string()))?;
         let role_prompt = loader::role_prompt(&cfg, s.role)
             .map_err(|err| PolicyError::new(PolicyCode::RolePromptTampered, err.to_string()))?;
-        let schema_name = schema_of(s.role);
+        let schema_name = handoff::attempt_schema(s.role, Some(run));
+        let audit_prompt;
+        let role_prompt = if schema_name == SchemaName::AuditVerdict {
+            audit_prompt = format!("{role_prompt}\n\n{}", audit::AUDIT_REVIEW_RULES);
+            audit_prompt.as_str()
+        } else {
+            role_prompt
+        };
         let schema = schema_doc(schema_name);
         let dir = attempt_dir(&self.state_dir, &s.run, &s.attempt);
 
@@ -6020,7 +6027,7 @@ pub fn reattach_running(supervisor: &mut Supervisor, registry: &Registry, roles:
             );
             continue;
         };
-        let schema_name = schema_of(agent.role);
+        let schema_name = handoff::attempt_schema(agent.role, registry.run(&attempt.run_id));
         let worktree = agent.worktree.clone().unwrap_or_else(|| agent.cwd.clone());
         let worktree_lock = supervisor.worktree_lock(&worktree);
         let ctx = AttemptContext {
@@ -6060,20 +6067,11 @@ fn adapter_for(provider: ProviderName) -> Arc<dyn ProviderAdapter> {
     }
 }
 
-fn schema_of(role: RoleName) -> SchemaName {
-    match role {
-        RoleName::Reviewer | RoleName::Security => SchemaName::ReviewVerdict,
-        RoleName::Verifier => SchemaName::VerifyReport,
-        RoleName::Builder => SchemaName::BuildResult,
-        RoleName::Lead => SchemaName::FreeText,
-        RoleName::Debater => SchemaName::DebateTurn,
-    }
-}
-
 fn schema_key(name: SchemaName) -> &'static str {
     match name {
         SchemaName::BuildResult => "build-result",
         SchemaName::ReviewVerdict => "review-verdict",
+        SchemaName::AuditVerdict => "audit-verdict",
         SchemaName::VerifyReport => "verify-report",
         SchemaName::FreeText => "free-text",
         SchemaName::DebateTurn => "debate-turn",
@@ -6085,6 +6083,7 @@ fn schema_key(name: SchemaName) -> &'static str {
 /// CLI, compiled by `jsonschema` and quoted into the builder's prompt on every spawn.
 fn schema_doc(name: SchemaName) -> Arc<Value> {
     static BUILD_RESULT: OnceLock<Arc<Value>> = OnceLock::new();
+    static AUDIT_VERDICT: OnceLock<Arc<Value>> = OnceLock::new();
     static REVIEW_VERDICT: OnceLock<Arc<Value>> = OnceLock::new();
     static VERIFY_REPORT: OnceLock<Arc<Value>> = OnceLock::new();
     static DEBATE_TURN: OnceLock<Arc<Value>> = OnceLock::new();
@@ -6093,6 +6092,7 @@ fn schema_doc(name: SchemaName) -> Arc<Value> {
     let cell = match name {
         SchemaName::BuildResult => &BUILD_RESULT,
         SchemaName::ReviewVerdict => &REVIEW_VERDICT,
+        SchemaName::AuditVerdict => &AUDIT_VERDICT,
         SchemaName::VerifyReport => &VERIFY_REPORT,
         SchemaName::DebateTurn => &DEBATE_TURN,
         SchemaName::FreeText => return Arc::clone(FREE_TEXT.get_or_init(|| Arc::new(Value::Null))),
@@ -6101,6 +6101,9 @@ fn schema_doc(name: SchemaName) -> Arc<Value> {
         let doc = match name {
             SchemaName::BuildResult => serde_json::to_value(schemars::schema_for!(BuildResult)),
             SchemaName::ReviewVerdict => serde_json::to_value(schemars::schema_for!(ReviewVerdict)),
+            SchemaName::AuditVerdict => {
+                serde_json::to_value(schemars::schema_for!(crate::core::types::AuditVerdict))
+            }
             SchemaName::VerifyReport => serde_json::to_value(schemars::schema_for!(VerifyReport)),
             SchemaName::DebateTurn => serde_json::to_value(schemars::schema_for!(DebateTurn)),
             SchemaName::FreeText => unreachable!("free text returned above"),
@@ -6113,7 +6116,8 @@ fn schema_doc(name: SchemaName) -> Arc<Value> {
 
 /// The schema as the builder's prompt quotes it.
 fn schema_hint(role: RoleName) -> String {
-    serde_json::to_string_pretty(&*schema_doc(schema_of(role))).unwrap_or_default()
+    serde_json::to_string_pretty(&*schema_doc(handoff::attempt_schema(role, None)))
+        .unwrap_or_default()
 }
 
 /// The run's denylist, compiled. A glob that does not compile is dropped with a warning rather than

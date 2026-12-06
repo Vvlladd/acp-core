@@ -32,6 +32,27 @@ use common::{
 const ACP: &str = env!("CARGO_BIN_EXE_acp");
 const MCP_PROTOCOL: &str = "2025-11-25";
 
+#[test]
+fn malformed_proxy_identity_never_becomes_a_standalone_door() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let state = short_state();
+    let repo = temp_git_repo();
+    for value in [b"".as_slice(), b"bad-id", b"\xff"] {
+        let output = std::process::Command::new(ACP)
+            .args(["mcp-proxy", "--repo"])
+            .arg(repo.path())
+            .env("ACP_STATE_DIR", state.path())
+            .env("ACP_LEAD_RUN_ID", std::ffi::OsStr::from_bytes(value))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ACP_LEAD_RUN_ID"));
+        assert!(output.stdout.is_empty());
+    }
+}
+
 fn short_state() -> TempDir {
     tempfile::Builder::new()
         // A random leading C after a hyphen would look like the forbidden -C flag
@@ -662,13 +683,33 @@ fn a_lead_run_id_env_attaches_caller_run_id_to_all_mutations() {
         assert_eq!(request["method"], json!("plan.start"));
         assert_eq!(request["params"]["callerRunId"], json!(lead_run));
 
-        let _ = proxy.call("audit_existing", json!({
-            "task": delegate_args()["task"],
-            "selection": {"baseRef":"HEAD", "target":{"kind":"workingTree"}}
-        })).await;
-        let request = tokio::time::timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+        let _ = proxy
+            .call(
+                "audit_existing",
+                json!({
+                    "task": delegate_args()["task"],
+                    "reviewer": {"provider":"claude","model":"opus"},
+                    "expectedChecks":{"reviewer":{"provider":"claude","model":"opus"}},
+                    "inspectImages": true,
+                    "selection": {"baseRef":"HEAD", "target":{"kind":"workingTree"}}
+                }),
+            )
+            .await;
+        let request = tokio::time::timeout(LIMIT, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(request["method"], "audit.start");
         assert_eq!(request["params"]["callerRunId"], json!(lead_run));
+        assert_eq!(
+            request["params"]["reviewer"],
+            json!({"provider":"claude","model":"opus"})
+        );
+        assert_eq!(
+            request["params"]["expectedChecks"]["reviewer"],
+            request["params"]["reviewer"]
+        );
+        assert_eq!(request["params"]["inspectImages"], true);
 
         for (method, args) in [
             ("send_message", json!({"agentId": lead_run, "message": "follow up"})),

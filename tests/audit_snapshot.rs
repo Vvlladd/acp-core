@@ -166,7 +166,7 @@ async fn selected_revision_is_fixed_and_empty_input_needs_no_worktree() {
 }
 
 #[tokio::test]
-async fn oversized_diff_and_invalid_base_refuse_without_touching_source_index() {
+async fn inspection_keeps_legacy_limit_and_invalid_base_refuses_without_touching_source_index() {
     let repo = repo();
     let state = tempfile::tempdir().unwrap();
     // Long textual lines produce a diff beyond the assembled budget without a large file list.
@@ -177,7 +177,7 @@ async fn oversized_diff_and_invalid_base_refuse_without_touching_source_index() 
     .unwrap();
     let index = std::fs::read(repo.path().join(".git/index")).unwrap();
     for base in ["HEAD", "--not-an-option"] {
-        let result = audit::capture(
+        let result = audit::capture_for_inspection(
             repo.path(),
             Selection {
                 base_ref: base.into(),
@@ -186,6 +186,7 @@ async fn oversized_diff_and_invalid_base_refuse_without_touching_source_index() 
             &state.path().join("artifacts"),
             &state.path().join("snapshot"),
             "acp-audit/refused",
+            true,
         )
         .await;
         assert!(result.is_err());
@@ -273,44 +274,87 @@ async fn dirty_submodule_is_refused_instead_of_reported_as_empty_input() {
 }
 
 #[tokio::test]
-async fn exactly_one_byte_over_the_diff_budget_is_refused() {
+async fn large_single_line_reassembles_exactly_and_every_batch_is_checked() {
     let repo = repo();
     let state = tempfile::tempdir().unwrap();
-    let path = repo.path().join("boundary.txt");
-    std::fs::write(&path, b"x").unwrap();
-    git(repo.path(), &["add", "boundary.txt"]);
-    let args = [
-        "diff",
-        "--cached",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--no-renames",
-        "--binary",
-        "HEAD",
-        "--",
-    ];
-    let overhead = git(repo.path(), &args).len() - 1;
-    std::fs::write(&path, vec![b'x'; git::MAX_FROZEN_DIFF_BYTES + 1 - overhead]).unwrap();
-    git(repo.path(), &["add", "boundary.txt"]);
-    assert_eq!(
-        git(repo.path(), &args).len(),
-        git::MAX_FROZEN_DIFF_BYTES + 1
-    );
-    let error = audit::capture(
-        repo.path(),
-        Selection {
-            base_ref: "HEAD".into(),
-            target: Target::WorkingTree {},
-        },
-        &state.path().join("artifacts"),
-        &state.path().join("snapshot"),
-        "acp-audit/boundary",
+    let limit = git::MAX_FROZEN_DIFF_BYTES;
+    std::fs::write(
+        repo.path().join("large.txt"),
+        "界".repeat(limit * 2 / 3 + 500),
     )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("8 MiB"));
-    assert!(!state.path().join("snapshot").exists());
+    .unwrap();
+    git(repo.path(), &["add", "."]);
+    let expected = git(
+        repo.path(),
+        &["diff", "--cached", "--no-renames", "HEAD", "--"],
+    );
+    let snapshot = capture(repo.path(), state.path(), Target::WorkingTree {}).await;
+    let evidence = snapshot.evidence.as_ref().unwrap();
+    assert_eq!(evidence.batches.len(), 3);
+    let mut actual = Vec::new();
+    for (i, batch) in evidence.batches.iter().enumerate() {
+        let part = std::fs::read_to_string(&batch.diff_path).unwrap();
+        assert!(part.len() <= limit);
+        assert_eq!(part.len(), batch.bytes);
+        let (header, body) = part.split_once("\n\n").unwrap();
+        assert!(header.contains(&format!("batch {}", i + 1)));
+        assert!(header.contains(&evidence.metadata_hash));
+        actual.extend_from_slice(body.as_bytes());
+    }
+    assert_eq!(actual, expected);
+    std::fs::write(&evidence.batches[1].diff_path, "replaced").unwrap();
+    assert!(audit::validate(&snapshot).await.is_err());
+}
+
+#[tokio::test]
+async fn binary_changes_keep_identity_and_offer_only_regular_target_images() {
+    let repo = repo();
+    let state = tempfile::tempdir().unwrap();
+    let path = "odd\tname\n.png";
+    std::fs::write(repo.path().join("gone.png"), b"\0old").unwrap();
+    std::fs::write(repo.path().join(path), b"\0previous").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "assets"]);
+    std::fs::remove_file(repo.path().join("gone.png")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", repo.path().join("unsafe.png")).unwrap();
+    let mut data = vec![0; 5 * 1024 * 1024];
+    let mut seed = 123456789u32;
+    for byte in &mut data[1..] {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        *byte = seed as u8;
+    }
+    for name in [path, "again.PNG"] {
+        std::fs::write(repo.path().join(name), &data).unwrap();
+    }
+    std::fs::write(repo.path().join("source.txt"), "new text\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    assert!(git(repo.path(), &["diff", "--cached", "--binary"]).len() > git::MAX_FROZEN_DIFF_BYTES);
+    let snapshot = capture(repo.path(), state.path(), Target::WorkingTree {}).await;
+    let evidence = snapshot.evidence.as_ref().unwrap();
+    assert_eq!(evidence.binary_files, 3);
+    assert_eq!(evidence.image_files, ["again.PNG", path]);
+    assert_eq!(evidence.batches.len(), 1);
+    assert_eq!(evidence.batches[0].diff_hash, snapshot.diff_hash);
+    let patch = std::fs::read_to_string(&snapshot.diff_path).unwrap();
+    assert!(patch.contains("+new text"));
+    assert!(!patch.contains("GIT binary patch"));
+    assert!(patch.contains(&evidence.metadata_hash));
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&evidence.metadata_path).unwrap()).unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["path"] == name).unwrap();
+    assert_eq!(row(path)["old"]["bytes"], 9);
+    assert_eq!(row(path)["new"]["bytes"], data.len());
+    assert_eq!(
+        row(path)["new"]["gitBlob"],
+        row("again.PNG")["new"]["gitBlob"]
+    );
+    assert_eq!(row("gone.png")["new"], serde_json::Value::Null);
+    assert_eq!(row("gone.png")["imageAvailable"], false);
+    assert_eq!(row("unsafe.png")["imageAvailable"], false);
+    std::fs::write(&evidence.metadata_path, b"[]").unwrap();
+    assert!(audit::validate(&snapshot).await.is_err());
 }
 
 #[tokio::test]
@@ -334,4 +378,152 @@ async fn unchanged_tracked_paths_stay_in_the_artifact_instead_of_the_socket_summ
         .unwrap_err()
         .to_string()
         .contains("manifest changed"));
+}
+
+#[tokio::test]
+async fn checkout_attributes_and_size_threshold_cannot_hide_text_or_force_binary_payload() {
+    let repo = repo();
+    let state = tempfile::tempdir().unwrap();
+    git(repo.path(), &["config", "core.bigFileThreshold", "1"]);
+    std::fs::write(
+        repo.path().join(".gitattributes"),
+        "opaque diff\nsource.txt -diff\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join(".git/info/attributes"),
+        "source.txt -diff\n",
+    )
+    .unwrap();
+    std::fs::write(repo.path().join("opaque"), b"hello\0world").unwrap();
+    std::fs::write(repo.path().join("source.txt"), b"visible text\n").unwrap();
+    let snapshot = capture(repo.path(), state.path(), Target::WorkingTree {}).await;
+    let patch = std::fs::read_to_string(&snapshot.diff_path).unwrap();
+    assert!(patch.contains("+visible text"));
+    assert!(!patch.contains("hello"));
+    assert_eq!(snapshot.evidence.as_ref().unwrap().binary_files, 1);
+}
+
+#[tokio::test]
+async fn binary_to_text_refuses_instead_of_hiding_replacement_source() {
+    let repo = repo();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("source.txt"), b"old\0binary").unwrap();
+    git(repo.path(), &["commit", "-qam", "old binary"]);
+    std::fs::write(repo.path().join("source.txt"), b"new source\n").unwrap();
+    let error = audit::capture(
+        repo.path(),
+        Selection {
+            base_ref: "HEAD".into(),
+            target: Target::WorkingTree {},
+        },
+        &state.path().join("artifacts"),
+        &state.path().join("snapshot"),
+        "acp-audit/mixed",
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("hide text"), "{error}");
+    assert!(!state.path().join("snapshot").exists());
+}
+
+#[tokio::test]
+async fn legacy_inspection_snapshot_remains_decodable_without_evidence() {
+    let repo = repo();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("source.txt"), "legacy\n").unwrap();
+    let snapshot = audit::capture_for_inspection(
+        repo.path(),
+        Selection {
+            base_ref: "HEAD".into(),
+            target: Target::WorkingTree {},
+        },
+        &state.path().join("artifacts"),
+        &state.path().join("snapshot"),
+        "acp-audit/legacy",
+        true,
+    )
+    .await
+    .unwrap();
+    let wire = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(wire["version"], 1);
+    assert!(wire.get("evidence").is_none());
+    audit::validate(&serde_json::from_value(wire).unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_utf8_git_path_is_refused_without_lossy_checkout() {
+    use std::os::unix::ffi::OsStrExt;
+    let repo = repo();
+    let state = tempfile::tempdir().unwrap();
+    let blob = String::from_utf8(git(repo.path(), &["rev-parse", "HEAD:source.txt"])).unwrap();
+    // Put a raw pathname directly into the index so this also works on filesystems
+    // that cannot materialize it.
+    let status = Command::new("git")
+        .current_dir(repo.path())
+        .args([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            blob.trim(),
+        ])
+        .arg(std::ffi::OsStr::from_bytes(b"invalid-\xff"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    git(repo.path(), &["commit", "-qm", "invalid path"]);
+    let error = audit::capture(
+        repo.path(),
+        Selection {
+            base_ref: "HEAD~1".into(),
+            target: Target::Revision {
+                revision: "HEAD".into(),
+            },
+        },
+        &state.path().join("artifacts"),
+        &state.path().join("snapshot"),
+        "acp-audit/invalid",
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("paths must be UTF-8"), "{error}");
+    assert!(!state.path().join("snapshot").exists());
+}
+
+#[tokio::test]
+async fn linked_worktree_reads_shared_objects_without_changing_config() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repository with spaces");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "acp-test"]);
+    git(&repo, &["config", "user.email", "acp-test@example.invalid"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "initial"]);
+    let linked = root.path().join("linked checkout");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let config = std::fs::read(repo.join(".git/config")).unwrap();
+    std::fs::write(linked.join("file with spaces"), "from linked checkout\n").unwrap();
+    let snapshot = capture(
+        &linked,
+        &root.path().join("audit state"),
+        Target::WorkingTree {},
+    )
+    .await;
+    assert_eq!(snapshot.files, ["file with spaces"]);
+    assert!(std::fs::read_to_string(snapshot.diff_path)
+        .unwrap()
+        .contains("+from linked checkout"));
+    assert_eq!(std::fs::read(repo.join(".git/config")).unwrap(), config);
 }

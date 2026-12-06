@@ -222,6 +222,9 @@ pub enum Command {
         task: Task,
         selection: git::audit::Selection,
         caller_run_id: Option<RunId>,
+        reviewer: Option<team::Assignment>,
+        inspect_images: bool,
+        expected_checks: Option<team::ExpectedChecks>,
         reply: Reply<PlanStartOut>,
     },
     AuditCaptured {
@@ -931,8 +934,25 @@ impl Core {
                 let _ = reply.send(out);
                 self.after_turn().await;
             }
-            Command::AuditStart { task, selection, caller_run_id, reply } => {
-                let out = self.start_audit(task, selection, caller_run_id).map(|run_id| PlanStartOut { run_id });
+            Command::AuditStart {
+                task,
+                selection,
+                caller_run_id,
+                reviewer,
+                inspect_images,
+                expected_checks,
+                reply,
+            } => {
+                let out = self
+                    .start_audit(
+                        task,
+                        selection,
+                        caller_run_id,
+                        reviewer,
+                        inspect_images,
+                        expected_checks,
+                    )
+                    .map(|run_id| PlanStartOut { run_id });
                 let _ = reply.send(out);
                 self.after_turn().await;
             }
@@ -2322,8 +2342,56 @@ impl CoreHandle {
         self.ask(|reply| Command::ConfirmedLeadStart { task, message, setup, proof, reply }).await
     }
 
-    pub async fn start_audit(&self, task: Task, selection: git::audit::Selection, caller_run_id: Option<RunId>) -> Result<PlanStartOut, CoreError> {
-        self.ask(|reply| Command::AuditStart { task, selection, caller_run_id, reply }).await
+    pub async fn start_audit(
+        &self,
+        task: Task,
+        selection: git::audit::Selection,
+        caller_run_id: Option<RunId>,
+    ) -> Result<PlanStartOut, CoreError> {
+        self.start_audit_with_options(task, selection, caller_run_id, None, false)
+            .await
+    }
+
+    /// Start a standalone audit with an optional reviewer and visual inspection.
+    /// Attributed callers must keep their recorded choices.
+    pub async fn start_audit_with_options(
+        &self,
+        task: Task,
+        selection: git::audit::Selection,
+        caller_run_id: Option<RunId>,
+        reviewer: Option<team::Assignment>,
+        inspect_images: bool,
+    ) -> Result<PlanStartOut, CoreError> {
+        self.start_guarded_audit(
+            task,
+            selection,
+            caller_run_id,
+            reviewer,
+            inspect_images,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_guarded_audit(
+        &self,
+        task: Task,
+        selection: git::audit::Selection,
+        caller_run_id: Option<RunId>,
+        reviewer: Option<team::Assignment>,
+        inspect_images: bool,
+        expected_checks: Option<team::ExpectedChecks>,
+    ) -> Result<PlanStartOut, CoreError> {
+        self.ask(|reply| Command::AuditStart {
+            task,
+            selection,
+            caller_run_id,
+            reviewer,
+            inspect_images,
+            expected_checks,
+            reply,
+        })
+        .await
     }
 
     /// Starts a host-to-worker debate (`debate.start`).

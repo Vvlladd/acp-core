@@ -5,6 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
 
+mod batches;
+pub use batches::{AuditBatch, AuditEvidence};
+
 const OP: &str = "audit_snapshot";
 const MAX_PATH_BYTES: usize = 1024 * 1024;
 const MAX_FILES: usize = 10_000;
@@ -44,6 +47,8 @@ pub struct Snapshot {
     pub manifest_path: PathBuf,
     pub manifest_hash: String,
     pub source_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<AuditEvidence>,
 }
 
 fn rejected(reason: impl Into<String>) -> GitError {
@@ -64,14 +69,50 @@ pub async fn capture(
     worktree: &Path,
     branch: &str,
 ) -> Result<Snapshot, GitError> {
-    capture_for_inspection(repo, selection, artifact_dir, worktree, branch, false).await
+    capture_inner(
+        repo,
+        selection,
+        artifact_dir,
+        worktree,
+        branch,
+        Capture::Audit,
+    )
+    .await
 }
 
 /// Local whole-project inspections need a materialized snapshot even without a changed file.
 /// Existing provider audits keep their original empty-input behavior through `capture`.
 pub async fn capture_for_inspection(
-    repo: &Path, selection: Selection, artifact_dir: &Path, worktree: &Path,
-    branch: &str, include_unchanged: bool,
+    repo: &Path,
+    selection: Selection,
+    artifact_dir: &Path,
+    worktree: &Path,
+    branch: &str,
+    include_unchanged: bool,
+) -> Result<Snapshot, GitError> {
+    capture_inner(
+        repo,
+        selection,
+        artifact_dir,
+        worktree,
+        branch,
+        Capture::Inspection { include_unchanged },
+    )
+    .await
+}
+
+enum Capture {
+    Audit,
+    Inspection { include_unchanged: bool },
+}
+
+async fn capture_inner(
+    repo: &Path,
+    selection: Selection,
+    artifact_dir: &Path,
+    worktree: &Path,
+    branch: &str,
+    mode: Capture,
 ) -> Result<Snapshot, GitError> {
     let base_sha = resolve_ref(repo, &selection.base_ref).await?;
     tokio::fs::create_dir_all(artifact_dir)
@@ -101,56 +142,22 @@ pub async fn capture_for_inspection(
     };
     // Gitlinks cannot represent modified nested source, and a linked worktree does not populate
     // their contents. Refuse both baseline and target gitlinks, including unchanged ones.
-    tracked_paths(repo, &base_sha).await?;
-    let tracked_paths = tracked_paths(repo, &tree_sha).await?;
-    // Binary data, symlinks and new files are represented by Git's object-to-object diff. No
-    // external diff driver/textconv, no lossy path parsing and no silently truncated review.
-    let diff = git_stdout_capped(
-        OP,
-        repo,
-        [
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            "--binary",
-            base_sha.as_str(),
-            tree_sha.as_str(),
-            "--",
-        ],
-        MAX_FROZEN_DIFF_BYTES,
-    )
-    .await?;
-    if diff.truncated || diff.raw.len() > MAX_FROZEN_DIFF_BYTES {
-        return Err(rejected("audit input exceeds the 8 MiB diff budget"));
-    }
-    let names = git_stdout_capped(
-        OP,
-        repo,
-        [
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            base_sha.as_str(),
-            tree_sha.as_str(),
-            "--",
-        ],
-        MAX_PATH_BYTES,
-    )
-    .await?;
-    if names.truncated || names.raw.len() > MAX_PATH_BYTES {
+    let old = batches::tree(repo, &base_sha).await?;
+    let new = batches::tree(repo, &tree_sha).await?;
+    let tracked_paths: Vec<_> = new.keys().collect();
+    // Compute changed paths from tree identities. Neither checkout attributes nor
+    // a user diff configuration may silently narrow the requested comparison.
+    let mut files: Vec<_> = old
+        .keys()
+        .chain(new.keys())
+        .filter(|path| old.get(*path) != new.get(*path))
+        .cloned()
+        .collect();
+    files.sort();
+    files.dedup();
+    if files.iter().map(String::len).sum::<usize>() > MAX_PATH_BYTES {
         return Err(rejected("audit input has too many path bytes"));
     }
-    let names = String::from_utf8(names.raw).map_err(|_| rejected("audit paths must be UTF-8"))?;
-    let files: Vec<_> = names
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
     if files.len() > MAX_FILES {
         return Err(rejected("audit input has too many files"));
     }
@@ -167,12 +174,43 @@ pub async fn capture_for_inspection(
     tokio::fs::write(&manifest_path, &manifest)
         .await
         .map_err(|source| GitError::Io { op: OP, source })?;
-    let diff_hash = format!("{:x}", Sha256::digest(&diff.raw));
-    tokio::fs::write(&diff_path, &diff.raw)
-        .await
-        .map_err(|source| GitError::Io { op: OP, source })?;
+    let (diff_hash, evidence) = match mode {
+        Capture::Audit => {
+            let (hash, evidence) =
+                batches::capture(repo, &base_sha, &tree_sha, &files, &old, &new, artifact_dir)
+                    .await?;
+            (hash, Some(evidence))
+        }
+        Capture::Inspection { .. } => {
+            let diff = git_stdout_capped(
+                OP,
+                repo,
+                [
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--no-renames",
+                    "--binary",
+                    base_sha.as_str(),
+                    tree_sha.as_str(),
+                    "--",
+                ],
+                MAX_FROZEN_DIFF_BYTES,
+            )
+            .await?;
+            if diff.truncated || diff.raw.len() > MAX_FROZEN_DIFF_BYTES {
+                return Err(rejected("audit input exceeds the 8 MiB diff budget"));
+            }
+            tokio::fs::write(&diff_path, &diff.raw)
+                .await
+                .map_err(|source| GitError::Io { op: OP, source })?;
+            (format!("{:x}", Sha256::digest(&diff.raw)), None)
+        }
+    };
     let mut snapshot = Snapshot {
-        version: 1,
+        version: if evidence.is_some() { 2 } else { 1 },
+        evidence,
         selection,
         base_sha,
         tree_sha,
@@ -195,7 +233,13 @@ pub async fn capture_for_inspection(
         ));
     }
     // An empty diff is an honest no-change result, and needs no check process or worktree.
-    if include_unchanged || !snapshot.files.is_empty() {
+    if matches!(
+        mode,
+        Capture::Inspection {
+            include_unchanged: true
+        }
+    ) || !snapshot.files.is_empty()
+    {
         add_worktree(repo, worktree, branch, &snapshot.base_sha).await?;
         git(
             OP,
@@ -234,7 +278,10 @@ async fn indexed(repo: &Path, index: &Path, args: &[&str]) -> Result<CappedGitOu
 /// Run before and after checks and during recovery. Tests may generate untracked build output,
 /// but cannot change the snapshot's tracked source, staging area, HEAD or frozen diff artifact.
 pub async fn validate(snapshot: &Snapshot) -> Result<(), GitError> {
-    if snapshot.version != 1 {
+    if !matches!(
+        (snapshot.version, &snapshot.evidence),
+        (1, None) | (2, Some(_))
+    ) {
         return Err(rejected("unknown audit snapshot version"));
     }
     checked_sha(OP, &snapshot.base_sha)?;
@@ -260,6 +307,9 @@ pub async fn validate(snapshot: &Snapshot) -> Result<(), GitError> {
         return Err(rejected(
             "the frozen audit diff changed or exceeds its bound",
         ));
+    }
+    if let Some(evidence) = &snapshot.evidence {
+        batches::validate(snapshot, evidence, dir.as_fd(), &diff).await?;
     }
     if snapshot.files.is_empty() && snapshot.source_hash.is_empty() {
         return Ok(());
@@ -314,36 +364,6 @@ pub async fn validate(snapshot: &Snapshot) -> Result<(), GitError> {
         ));
     }
     Ok(())
-}
-
-async fn tracked_paths(repo: &Path, tree: &str) -> Result<Vec<String>, GitError> {
-    let out = git_stdout_capped(OP, repo, ["ls-tree", "-rz", tree, "--"], MAX_PATH_BYTES).await?;
-    if out.truncated || out.raw.len() > MAX_PATH_BYTES {
-        return Err(rejected("audit tracked paths exceed their bound"));
-    }
-    let text = String::from_utf8(out.raw).map_err(|_| rejected("audit paths must be UTF-8"))?;
-    let mut paths = Vec::new();
-    for entry in text.split('\0').filter(|s| !s.is_empty()) {
-        let (header, path) = entry
-            .split_once('\t')
-            .ok_or_else(|| rejected("invalid tree entry"))?;
-        if header.starts_with("160000 ") {
-            return Err(rejected(
-                "audit snapshots do not support submodules or embedded repositories",
-            ));
-        }
-        if !["100644 blob ", "100755 blob ", "120000 blob "]
-            .iter()
-            .any(|mode| header.starts_with(mode))
-        {
-            return Err(rejected("unsupported audit tree entry"));
-        }
-        paths.push(path.to_string());
-    }
-    if paths.len() > MAX_FILES {
-        return Err(rejected("audit tracked files exceed their bound"));
-    }
-    Ok(paths)
 }
 
 /// Hash raw checkout bytes/types/modes, not Git-cleaned blobs. Clean filters, EOL conversion,

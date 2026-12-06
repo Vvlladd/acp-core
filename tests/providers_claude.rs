@@ -112,8 +112,7 @@ impl Fixture {
         }
     }
 
-    /// A read-only role. The shipped reviewer runs on Codex; what matters here is `writes: false`,
-    /// which is the only thing that may drop the sandbox flag.
+    /// A reviewer uses the restricted Claude tool profile without a writable sandbox.
     fn read_only() -> Self {
         Self {
             role: role_spec(RoleName::Reviewer, false),
@@ -329,12 +328,7 @@ fn skeleton(argv: &[String]) -> Vec<String> {
 }
 
 /// The design's flag order (§ Exact argv), with `<json>` where an inline document sits.
-fn expected_skeleton(
-    prompt: &str,
-    model: &str,
-    resume: Option<&str>,
-    sandbox: bool,
-) -> Vec<String> {
+fn expected_skeleton(prompt: &str, model: &str, resume: Option<&str>) -> Vec<String> {
     let mut expected = vec!["-p".to_string(), prompt.to_string()];
     if let Some(session_id) = resume {
         expected.extend(["--resume".to_string(), session_id.to_string()]);
@@ -347,11 +341,9 @@ fn expected_skeleton(
         "--agents".to_string(),
         "<json>".to_string(),
         "--agent".to_string(),
-        if sandbox { "builder" } else { "reviewer" }.to_string(),
+        "builder".to_string(),
     ]);
-    if sandbox {
-        expected.extend(["--settings".to_string(), "<json>".to_string()]);
-    }
+    expected.extend(["--settings".to_string(), "<json>".to_string()]);
     expected.extend([
         "--output-format".to_string(),
         "stream-json".to_string(),
@@ -497,7 +489,7 @@ fn fresh_sonnet_argv_matches_the_design_shape() {
     let argv = fixture.fresh(SONNET);
     assert_eq!(
         skeleton(&argv),
-        expected_skeleton(&fixture.prompt, SONNET, None, true)
+        expected_skeleton(&fixture.prompt, SONNET, None)
     );
     assert_builder_argv(&fixture, &argv, SONNET);
 }
@@ -508,7 +500,7 @@ fn fresh_opus_argv_matches_the_design_shape() {
     let argv = fixture.fresh(OPUS);
     assert_eq!(
         skeleton(&argv),
-        expected_skeleton(&fixture.prompt, OPUS, None, true)
+        expected_skeleton(&fixture.prompt, OPUS, None)
     );
     assert_builder_argv(&fixture, &argv, OPUS);
 }
@@ -519,7 +511,7 @@ fn resume_sonnet_argv_repeats_the_fresh_flags() {
     let argv = fixture.resume(SONNET);
     assert_eq!(
         skeleton(&argv),
-        expected_skeleton(&fixture.prompt, SONNET, Some(SESSION_ID), true)
+        expected_skeleton(&fixture.prompt, SONNET, Some(SESSION_ID))
     );
     assert_builder_argv(&fixture, &argv, SONNET);
     // The prompt still comes first; `--resume` follows it (V1 — resume repeats every fresh flag,
@@ -536,7 +528,7 @@ fn resume_opus_argv_repeats_the_fresh_flags() {
     let argv = fixture.resume(OPUS);
     assert_eq!(
         skeleton(&argv),
-        expected_skeleton(&fixture.prompt, OPUS, Some(SESSION_ID), true)
+        expected_skeleton(&fixture.prompt, OPUS, Some(SESSION_ID))
     );
     assert_builder_argv(&fixture, &argv, OPUS);
     assert_eq!(flag_value(&argv, "--resume"), SESSION_ID);
@@ -640,19 +632,45 @@ fn an_unsupported_effort_or_model_is_never_spelled_and_is_refused() {
 }
 
 #[test]
-fn a_read_only_role_gets_no_sandbox_settings() {
-    let fixture = Fixture::read_only();
-    let argv = fixture.fresh(SONNET);
-    assert_eq!(
-        skeleton(&argv),
-        expected_skeleton(&fixture.prompt, SONNET, None, false)
-    );
-    assert!(
-        !argv.iter().any(|token| token == "--settings"),
-        "a role that writes nothing needs no writable path"
-    );
-    assert_eq!(flag_value(&argv, "--agent"), "reviewer");
-    assert!(json_flag(&argv, "--agents").get("reviewer").is_some());
+fn catalog_reviewers_only_get_read_tools_on_fresh_and_resume() {
+    let catalog = agent_control_plane::roles::loader::load_roles(None).unwrap();
+    for role in [RoleName::Reviewer, RoleName::Security] {
+        let mut fixture = Fixture::read_only();
+        fixture.role = catalog.roles[&role].clone();
+        for configured in [None, Some(vec!["Bash".into(), "Write".into()])] {
+            fixture.role.tools = configured;
+            for argv in [fixture.fresh("opus"), fixture.resume("opus")] {
+                let name = if role == RoleName::Reviewer {
+                    "reviewer"
+                } else {
+                    "security"
+                };
+                assert_eq!(flag_value(&argv, "--agent"), name);
+                assert_eq!(flag_value(&argv, "--permission-mode"), "dontAsk");
+                assert_eq!(flag_values(&argv, "--tools"), ["Read", "Glob", "Grep"]);
+                assert_eq!(
+                    flag_values(&argv, "--allowedTools"),
+                    ["Read", "Glob", "Grep"]
+                );
+                assert_eq!(
+                    json_flag(&argv, "--agents")[name]["tools"],
+                    serde_json::json!(["Read", "Glob", "Grep"])
+                );
+                assert_eq!(
+                    json_flag(&argv, "--settings"),
+                    serde_json::json!({"disableAllHooks":true})
+                );
+                assert!(argv.iter().any(|s| s == "--disable-slash-commands"));
+                assert_eq!(
+                    json_flag(&argv, "--mcp-config"),
+                    serde_json::json!({"mcpServers":{}})
+                );
+                for tool in ["Bash", "Edit", "Write", "NotebookEdit", "mcp__*"] {
+                    assert!(flag_values(&argv, "--disallowedTools").contains(&tool));
+                }
+            }
+        }
+    }
 }
 
 #[test]

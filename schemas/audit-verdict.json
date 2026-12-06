@@ -1,0 +1,122 @@
+{
+  "$defs": {
+    "AuditCoverage": {
+      "additionalProperties": false,
+      "description": "What the worker reports reading beyond the batch text, and any gaps in required work.\nAn empty inspectedImages list is the default metadata-only review.",
+      "properties": {
+        "inspectedImages": {
+          "items": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "skipped": {
+          "items": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        }
+      },
+      "required": [
+        "inspectedImages",
+        "skipped"
+      ],
+      "type": "object"
+    },
+    "ReviewFinding": {
+      "additionalProperties": false,
+      "description": "One finding from a reviewer worker.",
+      "properties": {
+        "file": {
+          "maxLength": 400,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fix": {
+          "maxLength": 4000,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "problem": {
+          "maxLength": 4000,
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        }
+      },
+      "required": [
+        "file",
+        "fix",
+        "line",
+        "problem",
+        "severity"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "description": "Severity of one reviewer finding. `Blocking` findings drive the repair loop.",
+      "enum": [
+        "blocking",
+        "suggestion"
+      ],
+      "type": "string"
+    },
+    "Verdict": {
+      "description": "A reviewer's verdict. The casing matches the provider fixtures (`{\"verdict\":\"PASS\"}`).",
+      "enum": [
+        "PASS",
+        "FAIL",
+        "NATIVE_PERMISSION_REQUIRED"
+      ],
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "A single audit batch. Coverage is required so missing evidence cannot imply a pass.",
+  "properties": {
+    "coverage": {
+      "$ref": "#/$defs/AuditCoverage"
+    },
+    "diffHash": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/ReviewFinding"
+      },
+      "maxItems": 100,
+      "type": "array"
+    },
+    "verdict": {
+      "$ref": "#/$defs/Verdict"
+    }
+  },
+  "required": [
+    "coverage",
+    "diffHash",
+    "findings",
+    "verdict"
+  ],
+  "title": "AuditVerdict",
+  "type": "object"
+}

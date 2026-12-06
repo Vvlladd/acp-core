@@ -32,6 +32,7 @@ fn snapshot(dir: &TempDir) -> Snapshot {
         manifest_path: dir.path().join("tracked-files.json"),
         manifest_hash: "d".repeat(64),
         source_hash: "e".repeat(64),
+        evidence: None,
     }
 }
 fn seed(core: &mut Core, dir: &TempDir, prepared: bool) -> (RunId, AgentId) {
@@ -426,4 +427,81 @@ fn negative_validation_survives_failed_append_and_every_durable_prefix_stays_blo
             assert!(replay.pending_audit.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn guarded_retry_reuses_durable_submission_even_if_team_changes_and_rejects_conflicts() {
+    let dir = TempDir::new().unwrap();
+    let mut actor = core(&dir);
+    let reviewer: team::Assignment = serde_json::from_value(serde_json::json!({
+        "provider":"codex","model":"gpt-6.1-terra"
+    }))
+    .unwrap();
+    let expected = team::ExpectedChecks::from([("reviewer".to_owned(), reviewer.clone())]);
+    let task = Task {
+        id: format!("audit-{}", uuid::Uuid::new_v4()),
+        title: "One audit".into(),
+        description: "Review selected changes".into(),
+        files: vec![],
+        acceptance: vec!["Report coverage".into()],
+        evidence: None,
+    };
+    let selection = snapshot(&dir).selection;
+    let submit = |actor: &mut Core, task: Task, selection: Selection, images: bool| {
+        actor.start_audit(
+            task,
+            selection,
+            None,
+            Some(reviewer.clone()),
+            images,
+            Some(expected.clone()),
+        )
+    };
+    let id = submit(&mut actor, task.clone(), selection.clone(), false).unwrap();
+    assert_eq!(
+        submit(&mut actor, task.clone(), selection.clone(), false).unwrap(),
+        id
+    );
+    drop(actor);
+    // A recognized interrupted tail elsewhere must not poison every new guarded ID.
+    let unrelated = dir.path().join("runs").join(RunId::new_v4().to_string());
+    std::fs::create_dir_all(&unrelated).unwrap();
+    std::fs::write(
+        unrelated.join("events.jsonl"),
+        br#"{"seq":1,"kind":"run.cr"#,
+    )
+    .unwrap();
+    std::fs::write(team::team_path(dir.path()), "changed team").unwrap();
+    let mut replay = core(&dir);
+    assert_eq!(replay.registry.skipped_event_lines(), 1);
+    assert_eq!(replay.registry.incompatible_event_lines(), 0);
+    assert_eq!(
+        submit(&mut replay, task.clone(), selection.clone(), false).unwrap(),
+        id
+    );
+    assert!(submit(&mut replay, task.clone(), selection.clone(), true).is_err());
+    let mut changed = selection.clone();
+    changed.base_ref = "elsewhere".into();
+    assert!(submit(&mut replay, task.clone(), changed, false).is_err());
+    let mut altered = task.clone();
+    altered.description.push_str(" and more");
+    assert!(submit(&mut replay, altered, selection.clone(), false).is_err());
+    assert!(replay
+        .start_audit(task, selection, None, Some(reviewer), false, None)
+        .is_err());
+    assert_eq!(replay.registry.runs().count(), 1);
+}
+
+#[test]
+fn coverage_matches_exact_distinct_paths_in_any_order() {
+    let expected = ["a.png".to_owned(), "b.png".to_owned()];
+    let reversed = [expected[1].clone(), expected[0].clone()];
+    let repeated = [expected[0].clone(), expected[0].clone()];
+    assert_eq!(missing_images(&[], &[]), Some(0));
+    assert_eq!(missing_images(&expected, &reversed), Some(0));
+    assert_eq!(missing_images(&expected, &expected[..1]), Some(1));
+    assert_eq!(missing_images(&expected, &repeated), None);
+    assert_eq!(missing_images(&repeated, &[]), None);
+    assert_eq!(missing_images(&expected, &["A.png".into()]), None);
+    assert_eq!(missing_images(&expected, &["./a.png".into()]), None);
 }

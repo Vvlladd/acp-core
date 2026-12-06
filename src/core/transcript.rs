@@ -181,7 +181,16 @@ fn reply_text(role: RoleName, value: &Value) -> Option<String> {
             lines
         }
         RoleName::Reviewer | RoleName::Security => {
-            let mut lines = vec![value.get("verdict")?.as_str()?];
+            let mut lines = Vec::new();
+            if let Some(coverage) = value.get("coverage") {
+                lines.push("Worker verdict for this batch. See the audit check for validated coverage and outcome.");
+                lines.push(value.get("verdict")?.as_str()?);
+                for gap in coverage.get("skipped")?.as_array()? {
+                    lines.push(gap.as_str()?);
+                }
+            } else {
+                lines.push(value.get("verdict")?.as_str()?);
+            }
             for finding in value.get("findings")?.as_array()? {
                 lines.push(finding.get("problem")?.as_str()?);
                 if let Some(fix) = finding.get("fix").and_then(Value::as_str) {

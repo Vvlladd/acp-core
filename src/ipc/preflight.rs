@@ -16,6 +16,8 @@ pub(super) struct Request {
     #[serde(default)]
     accounts: Vec<AccountObservation>,
     builder_model: Option<String>,
+    #[serde(default, deserialize_with = "team::present_choice")]
+    reviewer: Option<team::Assignment>,
     verify: Option<bool>,
     review: Option<bool>,
 }
@@ -110,7 +112,20 @@ impl Connection {
             .map(|t| team::validate_team(cfg, t))
             .transpose()
             .map_err(RpcError::team_invalid)?;
-        let mut execution = team::capture_execution(cfg, valid.as_ref());
+        let (mut execution, selection) = match request.reviewer {
+            Some(choice) => (
+                team::capture_audit_reviewer(cfg, valid.as_ref(), choice),
+                "auditReviewer",
+            ),
+            None => (
+                team::capture_execution(cfg, valid.as_ref()),
+                if saved.is_some() {
+                    "savedTeam"
+                } else {
+                    "defaults"
+                },
+            ),
+        };
         if request.verify.is_some() || request.review.is_some() || request.builder_model.is_some() {
             if execution.mode != RunMode::Build {
                 return Err(RpcError::invalid_params(
@@ -129,6 +144,8 @@ impl Connection {
         }
         team::from_execution(cfg, &execution).map_err(RpcError::team_invalid)?;
         let mode = execution.mode;
+        let expected_checks =
+            (mode == RunMode::Audit).then(|| crate::core::preflight::expected_checks(&execution));
         let native = request
             .native
             .unwrap_or(detected != Some(false) || !request.host_checks.is_empty())
@@ -167,12 +184,16 @@ impl Connection {
         } else {
             "selectedChecks"
         };
-        Ok(json!({
+        let mut report = json!({
             "preflightVersion": 1, "ownerVersion": self.identity.server_version,
-            "selection": if saved.is_some() { "savedTeam" } else { "defaults" },
+            "auditOptionsVersion": 1, "selection": selection,
             "mode": mode, "workers": workers, "ratesUpdated": cfg.rates_updated,
             "nativeProjectHint": detected, "nativeChecks": if native { native_checks(&request.host_checks) } else { vec![] },
             "verificationRoute": route, "blocked": blocked,
-        }))
+        });
+        if let Some(checks) = expected_checks {
+            report["expectedChecks"] = json!(checks);
+        }
+        Ok(report)
     }
 }

@@ -113,6 +113,16 @@ pub struct Assignment {
     pub effort: Option<Effort>,
 }
 
+/// Optional audit choices must be omitted or well formed. Reject explicit nulls
+/// so malformed overrides or guards cannot silently spend on another assignment.
+pub(crate) fn present_choice<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+pub type ExpectedChecks = BTreeMap<String, Assignment>;
+
 /// `team.json` — who does what, as written by the app or `acp team set`.
 ///
 /// Deliberately **not** `deny_unknown_fields`: within a supported version an unknown key is
@@ -570,10 +580,42 @@ pub fn capture_execution(cfg: &RolesConfig, team: Option<&ValidTeam>) -> RunExec
             assignments.insert(role_key(role).to_string(), resolve_assignment(cfg, team, role));
         }
     }
-    RunExecution { lead_approval_run_id: None, lead_owner_run_id: None, terminal_lead_requested: false,
-        authorized_audit_selection: None, audit_selection: None, version: 1, mode: team.map_or(RunMode::Build, ValidTeam::mode), assignments, debate: None,
-        steps: team.map(|t| RunSteps { security: t.step_enabled(RoleName::Security), verify: t.step_enabled(RoleName::Verifier),
-            review: t.step_enabled(RoleName::Reviewer) }).unwrap_or_default() }
+    RunExecution {
+        lead_approval_run_id: None,
+        lead_owner_run_id: None,
+        terminal_lead_requested: false,
+        authorized_audit_selection: None,
+        audit_selection: None,
+        inspect_images: false,
+        guarded_audit: false,
+        version: 1,
+        mode: team.map_or(RunMode::Build, ValidTeam::mode),
+        assignments,
+        debate: None,
+        steps: team
+            .map(|t| RunSteps {
+                security: t.step_enabled(RoleName::Security),
+                verify: t.step_enabled(RoleName::Verifier),
+                review: t.step_enabled(RoleName::Reviewer),
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// Shared by preflight and admission. Preserve the saved team's verification
+/// and security choices. Without a saved team, only the named reviewer runs.
+/// Callers revalidate the result with `from_execution` before use.
+pub(crate) fn capture_audit_reviewer(
+    cfg: &RolesConfig,
+    team: Option<&ValidTeam>,
+    reviewer: Assignment,
+) -> RunExecution {
+    let mut execution = capture_execution(cfg, team);
+    execution.mode = RunMode::Audit;
+    execution.steps.verify = team.is_some_and(|t| t.step_enabled(RoleName::Verifier));
+    execution.steps.review = true;
+    execution.assignments.insert("reviewer".into(), reviewer);
+    execution
 }
 
 /// Revalidate a persisted selection against the closed runtime catalog, without consulting the

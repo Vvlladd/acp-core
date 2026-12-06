@@ -981,6 +981,74 @@ fn a_core_policy_rejection_is_structured_content_with_is_error() {
     });
 }
 
+#[test]
+fn standalone_audit_options_are_advertised_and_recorded_without_a_saved_team() {
+    common::with_shared_env(|| async {
+        let coverage = json!({"inspectedImages":["art.png"],"skipped":[]}).to_string();
+        let world = LoopWorld::new("pass", &[("ACP_FAKE_AUDIT_COVERAGE", &coverage)]);
+        std::fs::write(
+            world.repo_root().join(".git/info/exclude"),
+            ".acp/\n.acp-fake-*\n",
+        )
+        .unwrap();
+        std::fs::write(
+            world.repo_root().join("art.png"),
+            b"\x89PNG\r\n\x1a\n\0fixture",
+        )
+        .unwrap();
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let mut peer = Peer::connect(actor.handle.clone()).await;
+        let tools = peer.tools().await;
+        let schema = &tools
+            .iter()
+            .find(|tool| tool["name"] == "audit_existing")
+            .unwrap()["inputSchema"];
+        assert!(schema["properties"]["reviewer"].is_object());
+        assert!(schema["properties"]["expectedChecks"].is_object());
+        assert!(schema["properties"]["inspectImages"].is_object());
+        assert!(!schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reviewer")));
+
+        let reviewer = json!({"provider":"claude","model":"opus","effort":"medium"});
+        let args = json!({
+            "task":loop_task("mcp-standalone"),
+            "selection":{"baseRef":"HEAD","target":{"kind":"workingTree"}},
+            "reviewer":reviewer,"inspectImages":true,"expectedChecks":{"reviewer":reviewer}
+        });
+        let response = peer.call("audit_existing", args).await;
+        let run = success(&response)["runId"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        common::wait_for_log(&world, &run, "standalone audit completed", |events| {
+            events.iter().any(|event| {
+                matches!(
+                    event.payload,
+                    agent_control_plane::core::types::EventPayload::RunStatus_ {
+                        status: agent_control_plane::core::types::RunStatus::Completed,
+                        ..
+                    }
+                )
+            })
+        })
+        .await;
+        let status = peer.call("get_status", json!({"runId":run})).await;
+        let execution = &success(&status)["runs"][0]["execution"];
+        assert_eq!(execution["mode"], "audit");
+        assert_eq!(execution["assignments"]["reviewer"], reviewer);
+        assert_eq!(execution["steps"]["review"], true);
+        assert_eq!(execution["steps"]["verify"], false);
+        assert_eq!(execution["inspectImages"], true);
+        assert!(!world.state_dir().join("team.json").exists());
+        quiesce(&actor.handle).await;
+        peer.close().await;
+        actor.stop().await;
+    });
+}
+
 /// `delegate` over MCP starts a real worker: the answer is a `DelegateOut` — with no `ok` field —
 /// and `get_status` sees the run it names.
 #[test]

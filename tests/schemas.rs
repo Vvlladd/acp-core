@@ -58,6 +58,13 @@ fn generated() -> Vec<(&'static str, Value)> {
             )),
         ),
         (
+            "schemas/audit-verdict.json",
+            require_all_properties(strip_dollar_schema(
+                serde_json::to_value(schema_for!(agent_control_plane::core::types::AuditVerdict))
+                    .expect("AuditVerdict schema"),
+            )),
+        ),
+        (
             REVIEW_VERDICT,
             require_all_properties(strip_dollar_schema(
                 serde_json::to_value(schema_for!(ReviewVerdict)).expect("ReviewVerdict schema"),

@@ -949,7 +949,14 @@ impl Connection {
         check_task(&params.task)?;
         let out = self
             .core
-            .start_audit(params.task, params.selection, params.caller_run_id)
+            .start_guarded_audit(
+                params.task,
+                params.selection,
+                params.caller_run_id,
+                params.reviewer,
+                params.inspect_images,
+                params.expected_checks,
+            )
             .await
             .map_err(RpcError::from_core)?;
         to_value(&out)
@@ -1509,6 +1516,12 @@ struct DebateEndParams {
 struct AuditStartParams {
     task: Task,
     selection: crate::workspace::git::audit::Selection,
+    #[serde(default, deserialize_with = "team::present_choice")]
+    reviewer: Option<team::Assignment>,
+    #[serde(default, deserialize_with = "team::present_choice")]
+    expected_checks: Option<team::ExpectedChecks>,
+    #[serde(default)]
+    inspect_images: bool,
     #[serde(default)]
     caller_run_id: Option<RunId>,
 }

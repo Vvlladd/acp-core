@@ -44,9 +44,19 @@ and run `acp doctor --repo /absolute/path/to/your/repository` before delegating.
   decide plans and authorize one verified local commit per integration gate.
 - Run standalone advisory Swift Review using the bundled, locally sandboxed analyzer.
 - [Debate another model](#debate-another-model): the host argues one side and a read-only
-  worker from the other provider argues the other, until the host stops it. Unreleased.
+  worker from the other provider argues the other, until the host stops it.
 
-### December preview (CLI 0.1.1)
+### Audits in CLI 0.1.2
+
+Choose [a reviewer for one audit](docs/PROTOCOL.md#one-reviewer-for-a-single-audit)
+without changing the saved team. ACP records binary metadata, supports optional
+visual inspection and divides large text patches into bounded review batches.
+The host can [recover a lost submission reply](docs/PROTOCOL.md#recover-an-uncertain-audit-submission)
+using the original guarded request. Check [coverage and upgrade compatibility](docs/PROTOCOL.md#audit-batches-and-coverage)
+before upgrading existing state. Use compatible readers after writing a new
+audit snapshot or debate. Older owners may refuse the entire history.
+
+### Other December preview features
 
 - [Check the team](docs/PROTOCOL.md#preflight-before-delegation) before delegation.
   Add `--native` to plan which checks need the host.
@@ -80,7 +90,7 @@ are maintained separately. Downloaded previews may predate these capabilities.
 
 ### Debate another model
 
-Unreleased: not in the December preview. `acp debate start <file.json>` starts a read-only
+With CLI 0.1.2, `acp debate start <file.json>` starts a read-only
 **debater** from a per-debate opponent, usually the other provider: Claude Code debates a Codex
 model and Codex debates a Claude model. The host conversation argues its side through
 `acp await` and `acp send` until it decides to stop, unless the person sets `rounds` or

@@ -155,6 +155,14 @@ fn enabled(execution: &RunExecution) -> impl Iterator<Item = (RoleName, &Assignm
     })
 }
 
+/// Both the preflight receipt and the actor's admission guard cover exactly the
+/// workers that can run. Keep disabled defaults and transient availability out.
+pub(crate) fn expected_checks(execution: &RunExecution) -> team::ExpectedChecks {
+    enabled(execution)
+        .map(|(role, assignment)| (team::role_key(role).to_owned(), assignment.clone()))
+        .collect()
+}
+
 fn invalid(reason: impl Into<String>) -> CoreError {
     PolicyError::new(PolicyCode::DelegationNotAllowed, reason.into()).into()
 }
@@ -233,6 +241,36 @@ impl Core {
             .collect())
     }
 
+    fn check_worker_admission(
+        &self,
+        role: RoleName,
+        assignment: &Assignment,
+        time: u64,
+    ) -> Result<(), PolicyError> {
+        if let Some(issue) = self.worker_preflight(role, assignment, time).issue {
+            return Err(PolicyError::new(PolicyCode::DelegationNotAllowed, format!(
+                "{issue} for {} model {}. Run acp team preflight and verify current account access or explicitly choose another supported assignment.",
+                team::role_key(role), assignment.model
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check only the next worker. New evidence about a completed role must
+    /// not prevent the remaining, independently authorized checks from running.
+    pub(super) fn check_audit_admission(
+        &self,
+        execution: &RunExecution,
+        role: RoleName,
+    ) -> Result<(), PolicyError> {
+        let (_, assignment) = enabled(execution)
+            .find(|(selected, _)| *selected == role)
+            .ok_or_else(|| {
+                PolicyError::new(PolicyCode::RunBlocked, "missing recorded audit assignment")
+            })?;
+        self.check_worker_admission(role, assignment, now())
+    }
+
     /// Recheck the actual assignments, including per-item overrides, before allocating work.
     pub(super) fn check_provider_admission(
         &self,
@@ -240,12 +278,7 @@ impl Core {
     ) -> Result<(), CoreError> {
         let time = now();
         for (role, assignment) in enabled(execution) {
-            if let Some(issue) = self.worker_preflight(role, assignment, time).issue {
-                return Err(invalid(format!(
-                    "{issue} for {} model {}. Run acp team preflight and verify current account access or explicitly choose another supported assignment.",
-                    team::role_key(role), assignment.model
-                )));
-            }
+            self.check_worker_admission(role, assignment, time)?;
         }
         Ok(())
     }

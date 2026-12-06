@@ -421,6 +421,7 @@ pub enum SandboxMode {
 pub enum SchemaName {
     BuildResult,
     ReviewVerdict,
+    AuditVerdict,
     VerifyReport,
     FreeText,
     DebateTurn,
@@ -671,6 +672,12 @@ pub struct RunExecution {
     pub authorized_audit_selection: Option<crate::workspace::git::audit::Selection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_selection: Option<crate::workspace::git::audit::Selection>,
+    /// Explicit visual inspection request, retained across retries and replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspect_images: bool,
+    /// A standalone host supplied an exact preflight guard and a unique audit task ID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guarded_audit: bool,
     pub steps: RunSteps,
     pub version: u32,
     pub mode: RunMode,
@@ -749,6 +756,12 @@ pub enum AuditOutcome { Pass, Fail, Blocked, NothingToRun }
 #[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuditCheck {
+    /// One-based review batch. Absent for the whole-snapshot verifier and older audits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<usize>,
+    /// Untrusted worker attestation for a validated, hash-matched verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<AuditCoverage>,
     pub attempt_id: AttemptId,
     pub role: RoleName,
     pub diff_hash: String,
@@ -1224,6 +1237,29 @@ pub struct ReviewVerdict {
     // open an integrate gate for the exact diff the reviewer was shown.
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     pub diff_hash: String,
+}
+
+/// What the worker reports reading beyond the batch text, and any gaps in required work.
+/// An empty inspectedImages list is the default metadata-only review.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AuditCoverage {
+    #[schemars(length(max = 256), inner(length(min = 1, max = 1024)))]
+    pub inspected_images: Vec<String>,
+    #[schemars(length(max = 32), inner(length(min = 1, max = 500)))]
+    pub skipped: Vec<String>,
+}
+
+/// A single audit batch. Coverage is required so missing evidence cannot imply a pass.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AuditVerdict {
+    pub verdict: Verdict,
+    #[schemars(length(max = 100))]
+    pub findings: Vec<ReviewFinding>,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub diff_hash: String,
+    pub coverage: AuditCoverage,
 }
 
 /// What one verify attempt found (B1). `nothing-to-run` is a first-class answer: a repo with no
@@ -2218,9 +2254,9 @@ mod tests {
                     target: crate::workspace::git::audit::Target::WorkingTree {} },
                 base_sha: "a".repeat(40), tree_sha: "b".repeat(40), worktree: "/repo/audit".into(),
                 diff_path: "/state/audit.diff".into(), diff_hash: "c".repeat(64), files: vec!["a.txt".into()],
-                manifest_path: "/state/tracked-files.json".into(), manifest_hash: "e".repeat(64), source_hash: "d".repeat(64),
+                manifest_path: "/state/tracked-files.json".into(), manifest_hash: "e".repeat(64), source_hash: "d".repeat(64), evidence: None,
             } },
-            EventPayload::AuditChecked { check: AuditCheck { attempt_id: attempt, role: RoleName::Verifier,
+            EventPayload::AuditChecked { check: AuditCheck { batch: None, coverage: None, attempt_id: attempt, role: RoleName::Verifier,
                 diff_hash: "c".repeat(64), outcome: AuditOutcome::NothingToRun, summary: "No test command".into() } },
             EventPayload::SecurityVerdict { attempt_id: attempt, builder_attempt_id: attempt,
                 verdict: Verdict::Pass, findings: vec![], diff_hash: "c".repeat(64) },

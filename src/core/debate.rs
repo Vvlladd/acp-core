@@ -144,6 +144,8 @@ impl Core {
             terminal_lead_requested: false,
             authorized_audit_selection: None,
             audit_selection: None,
+            inspect_images: false,
+            guarded_audit: false,
             steps: RunSteps {
                 verify: false,
                 review: false,

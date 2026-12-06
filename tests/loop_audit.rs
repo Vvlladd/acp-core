@@ -205,9 +205,16 @@ fn audit_recovery_keeps_the_snapshot_and_selection_while_the_source_and_team_cha
         );
         std::fs::write(world.repo_root().join("existing.txt"), "selected bytes\n").unwrap();
         let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let reviewer = serde_json::from_value(json!({"provider":"claude","model":"opus"})).unwrap();
         let run = actor
             .handle
-            .start_audit(loop_task("T88-restart"), selection(), None)
+            .start_audit_with_options(
+                loop_task("T88-restart"),
+                selection(),
+                None,
+                Some(reviewer),
+                false,
+            )
             .await
             .unwrap()
             .run_id;
@@ -259,6 +266,13 @@ fn audit_recovery_keeps_the_snapshot_and_selection_while_the_source_and_team_cha
         assert_eq!(record.status, RunStatus::Completed, "{events:#?}");
         assert_eq!(record.audit.as_ref().unwrap().snapshot, snapshot);
         assert_eq!(record.agent_ids.len(), 2);
+        let reviewer = record
+            .agent_ids
+            .iter()
+            .map(|id| registry.agent(id).unwrap())
+            .find(|agent| agent.role == RoleName::Reviewer)
+            .unwrap();
+        assert_eq!(reviewer.model, "opus", "restart must keep the override");
         assert_eq!(record.audit.as_ref().unwrap().checks.len(), 2);
         assert_eq!(
             std::fs::read_to_string(world.repo_root().join("existing.txt")).unwrap(),
@@ -503,6 +517,13 @@ fn human_audit_setup_is_required_recorded_and_enforced_after_team_changes() {
         let task = loop_task("T88-human-audit");
         let saved = team::load_team(world.state_dir()).unwrap().unwrap();
         let selected = Selection { base_ref: "HEAD".into(), target: Target::Revision { revision: "HEAD".into() } };
+        let unknown = agent_control_plane::core::types::RunId::new_v4();
+        let err = actor
+            .handle
+            .start_audit(task.clone(), selected.clone(), Some(unknown))
+            .await
+            .expect_err("unknown attribution must never use the saved audit team");
+        assert!(err.to_string().contains("recorded audit"), "{err}");
         assert!(actor.handle.start_lead(task.clone(), task.description.clone()).await.is_err());
         assert!(world.reopen().state().runs.is_empty(), "no run before input selection");
         let mut wrong_team = saved.clone();
@@ -525,20 +546,287 @@ fn human_audit_setup_is_required_recorded_and_enforced_after_team_changes() {
         assert!(registry.run(&lead.run_id).unwrap().audit.is_none());
         let plan: Team = serde_json::from_value(json!({"version":3,"mode":"plan","name":"New team","roles":{}})).unwrap();
         team::save_team(world.state_dir(), &plan).unwrap();
-        assert!(actor.handle.start_audit(task.clone(), selection(), Some(lead.run_id)).await.is_err(),
-            "the lead cannot replace a committed input with the working tree");
-        assert!(actor.handle.start_lead_with_setup(task.clone(), task.description.clone(),
-            agent_control_plane::core::LeadSetup { audit_selection: Some(selected.clone()), expected_team: Some(plan), lead_approved: false })
-            .await.is_err(), "planning cannot silently consume an audit selection");
-        let run = actor.handle.start_audit(task, selected.clone(), Some(lead.run_id)).await.unwrap().run_id;
-        wait_for_log(&world, &run, "empty human audit", |events| events.iter().any(|e|
-            matches!(e.payload, EventPayload::RunStatus_ { status: RunStatus::Completed, .. }))).await;
+        let reviewer = serde_json::from_value(json!({"provider":"claude","model":"opus"})).unwrap();
+        for (choice, images) in [(Some(reviewer), false), (None, true)] {
+            let err = actor
+                .handle
+                .start_audit_with_options(
+                    task.clone(),
+                    selected.clone(),
+                    Some(lead.run_id),
+                    choice,
+                    images,
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("recorded audit choices"), "{err}");
+        }
+        assert_eq!(
+            world.reopen().state().runs.len(),
+            1,
+            "refusals create no child runs"
+        );
+        assert!(
+            actor
+                .handle
+                .start_audit(task.clone(), selection(), Some(lead.run_id))
+                .await
+                .is_err(),
+            "the lead cannot replace a committed input with the working tree"
+        );
+        assert!(
+            actor
+                .handle
+                .start_lead_with_setup(
+                    task.clone(),
+                    task.description.clone(),
+                    agent_control_plane::core::LeadSetup {
+                        audit_selection: Some(selected.clone()),
+                        expected_team: Some(plan),
+                        lead_approved: false
+                    }
+                )
+                .await
+                .is_err(),
+            "planning cannot silently consume an audit selection"
+        );
+        let run = actor
+            .handle
+            .start_audit(task, selected.clone(), Some(lead.run_id))
+            .await
+            .unwrap()
+            .run_id;
+        wait_for_log(&world, &run, "empty human audit", |events| {
+            events.iter().any(|e| {
+                matches!(
+                    e.payload,
+                    EventPayload::RunStatus_ {
+                        status: RunStatus::Completed,
+                        ..
+                    }
+                )
+            })
+        })
+        .await;
         let registry = world.reopen();
         let record = registry.run(&run).unwrap();
         assert_eq!(record.execution.as_ref().unwrap().authorized_audit_selection, Some(selected));
         assert!(record.agent_ids.is_empty());
         assert!(record.gate_ids.is_empty());
+        let child_selection = record
+            .execution
+            .as_ref()
+            .unwrap()
+            .audit_selection
+            .clone()
+            .unwrap();
+        assert!(
+            actor
+                .handle
+                .start_audit(loop_task("child-as-lead"), child_selection, Some(run))
+                .await
+                .is_err(),
+            "an audit child cannot act as its parent lead"
+        );
         quiesce(&actor.handle).await;
         actor.stop().await;
+    });
+}
+
+#[test]
+fn multi_batch_audit_restarts_mid_review_keeps_findings_and_verifies_once() {
+    common::with_shared_env(|| async {
+        let world = setup_with_security(true, true, true, &[]);
+        let release = world.state_dir().join("release-reviewer");
+        // Pause the first reviewer after the verifier. A subsequent restart must
+        // adopt the running attempt with the audit schema and use the frozen plan.
+        common::configure_fakes(
+            world.repo_root(),
+            "fail_then_pass",
+            &[("ACP_FAKE_REVIEW_WAIT_FILE", release.to_str().unwrap())],
+        );
+        std::fs::write(
+            world.repo_root().join("long.txt"),
+            "one long changed line\n".repeat(420_000),
+        )
+        .unwrap();
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let run = actor
+            .handle
+            .start_audit(loop_task("batch-restart"), selection(), None)
+            .await
+            .unwrap()
+            .run_id;
+        wait_for_log(&world, &run, "reviewer started", |events| {
+            events
+                .iter()
+                .filter(|e| matches!(e.payload, EventPayload::AgentSession { .. }))
+                .count()
+                >= 2
+        })
+        .await;
+        actor.stop().await;
+        std::fs::write(world.repo_root().join("long.txt"), "newer source").unwrap();
+        std::fs::write(team::team_path(world.state_dir()), "broken newer team").unwrap();
+        let restarted = start_actor(
+            &world,
+            embedded_roles(),
+            ActorOpts {
+                reattach: true,
+                no_tick: false,
+            },
+        );
+        std::fs::write(release, "continue").unwrap();
+        wait_for_log(&world, &run, "batch terminal", |events| {
+            events.iter().any(|e| {
+                matches!(
+                    e.payload,
+                    EventPayload::RunStatus_ {
+                        status: RunStatus::Failed | RunStatus::Completed | RunStatus::Blocked,
+                        ..
+                    }
+                )
+            })
+        })
+        .await;
+        let registry = world.reopen();
+        let record = registry.run(&run).unwrap();
+        let audit = record.audit.as_ref().unwrap();
+        let parts = &audit.snapshot.evidence.as_ref().unwrap().batches;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            record.status,
+            RunStatus::Failed,
+            "{:?} {:?}",
+            record.blocked_reason,
+            audit.checks
+        );
+        assert_eq!(record.agent_ids.len(), 5);
+        assert_eq!(audit.checks.len(), 5);
+        assert_eq!(audit.checks[0].role, RoleName::Verifier);
+        assert_eq!(audit.checks[0].batch, None);
+        assert_eq!(audit.checks[0].diff_hash, audit.snapshot.diff_hash);
+        for (offset, role) in [(1, RoleName::Reviewer), (3, RoleName::Security)] {
+            for (i, part) in parts.iter().enumerate() {
+                let check = &audit.checks[offset + i];
+                assert_eq!((check.role, check.batch), (role, Some(i + 1)));
+                assert_eq!(check.diff_hash, part.diff_hash);
+                assert!(check.coverage.is_some());
+            }
+        }
+        assert_eq!(audit.checks[1].outcome, AuditOutcome::Fail);
+        assert_eq!(audit.checks[2].outcome, AuditOutcome::Pass);
+        assert!(!registry
+            .attempt(&audit.checks[1].attempt_id)
+            .unwrap()
+            .structured
+            .as_ref()
+            .unwrap()["findings"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(record.gate_ids.is_empty());
+        quiesce(&restarted.handle).await;
+        restarted.stop().await;
+    });
+}
+
+#[test]
+fn visual_coverage_requires_exact_worker_reports_and_keeps_skips_visible() {
+    common::with_shared_env(|| async {
+        for (inspect, images, skipped, status) in [
+            (false, vec![], vec![], RunStatus::Completed),
+            (true, vec!["art.png"], vec![], RunStatus::Completed),
+            (true, vec![], vec![], RunStatus::Blocked),
+            (true, vec!["other.png"], vec![], RunStatus::Blocked),
+            (true, vec!["art.png", "art.png"], vec![], RunStatus::Blocked),
+            (false, vec!["art.png"], vec![], RunStatus::Blocked),
+            (
+                false,
+                vec![],
+                vec!["could not finish text"],
+                RunStatus::Blocked,
+            ),
+        ] {
+            let coverage = json!({"inspectedImages":images,"skipped":skipped}).to_string();
+            let world = setup(false, true, &[("ACP_FAKE_AUDIT_COVERAGE", &coverage)]);
+            std::fs::write(
+                world.repo_root().join("art.png"),
+                b"\x89PNG\r\n\x1a\n\0fixture",
+            )
+            .unwrap();
+            let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+            let run = actor
+                .handle
+                .start_audit_with_options(loop_task("images"), selection(), None, None, inspect)
+                .await
+                .unwrap()
+                .run_id;
+            wait_for_log(&world, &run, "image terminal", |events| {
+                events.iter().any(|e| {
+                    matches!(
+                        e.payload,
+                        EventPayload::RunStatus_ {
+                            status: RunStatus::Failed | RunStatus::Completed | RunStatus::Blocked,
+                            ..
+                        }
+                    )
+                })
+            })
+            .await;
+            let registry = world.reopen();
+            let record = registry.run(&run).unwrap();
+            let audit = record.audit.as_ref().unwrap();
+            assert_eq!(record.status, status, "{coverage} {:?}", audit.checks);
+            assert_eq!(record.execution.as_ref().unwrap().inspect_images, inspect);
+            assert_eq!(audit.checks.len(), 1);
+            let check = &audit.checks[0];
+            assert_eq!(check.batch, Some(1));
+            if status == RunStatus::Completed || !skipped.is_empty() {
+                let report = check.coverage.as_ref().unwrap();
+                assert_eq!(report.inspected_images, images);
+                assert_eq!(report.skipped, skipped);
+            }
+            assert!(record.gate_ids.is_empty());
+            quiesce(&actor.handle).await;
+            actor.stop().await;
+        }
+    });
+}
+
+#[test]
+fn impossible_visual_scope_stops_before_any_worker() {
+    common::with_shared_env(|| async {
+        for count in [0, 257] {
+            let world = setup(true, true, &[]);
+            std::fs::write(world.repo_root().join("text.txt"), "change").unwrap();
+            for i in 0..count {
+                std::fs::write(world.repo_root().join(format!("{i}.png")), b"\0image").unwrap();
+            }
+            let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+            let run = actor
+                .handle
+                .start_audit_with_options(loop_task("visual-bound"), selection(), None, None, true)
+                .await
+                .unwrap()
+                .run_id;
+            wait_for_log(&world, &run, "visual input blocked", |events| {
+                events.iter().any(|e| {
+                    matches!(
+                        e.payload,
+                        EventPayload::RunStatus_ {
+                            status: RunStatus::Blocked,
+                            ..
+                        }
+                    )
+                })
+            })
+            .await;
+            let registry = world.reopen();
+            let record = registry.run(&run).unwrap();
+            assert!(record.agent_ids.is_empty());
+            assert!(record.blocked_reason.as_ref().unwrap().contains("Visual"));
+            actor.stop().await;
+        }
     });
 }

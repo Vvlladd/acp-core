@@ -271,6 +271,15 @@ fn check_sandbox(plan: &SpawnPlan, ctx: &ArgvCtx<'_>) -> Result<(), PolicyError>
     if ctx.role == RoleName::Lead && ctx.provider == ProviderName::Codex {
         crate::providers::codex::lead::check_plan(plan, ctx.worktree, ctx.state_dir, ctx.lead_run_id)?;
     }
+    if ctx.provider == ProviderName::Claude
+        && matches!(ctx.role, RoleName::Reviewer | RoleName::Security)
+        && (ctx.sandboxed || !crate::providers::claude::safe_review_argv(&plan.argv, ctx.role))
+    {
+        return Err(PolicyError::new(
+            PolicyCode::UnsafeArgv,
+            "Claude review requires the restricted read-only tool profile",
+        ));
+    }
     if !ctx.sandboxed {
         if ctx.evidence {
             return match ctx.provider {
@@ -3088,12 +3097,19 @@ fn native_permission_error(raw: &RawResult) -> Option<AttemptError> {
 }
 
 fn native_access_requested(schema: SchemaName, validated: bool, value: &Value) -> bool {
-    validated && match schema {
-        SchemaName::BuildResult => value.get("status").and_then(Value::as_str) == Some("native_permission_required"),
-        SchemaName::VerifyReport => value.get("status").and_then(Value::as_str) == Some("native-permission-required"),
-        SchemaName::ReviewVerdict => value.get("verdict").and_then(Value::as_str) == Some("NATIVE_PERMISSION_REQUIRED"),
-        _ => false,
-    }
+    validated
+        && match schema {
+            SchemaName::BuildResult => {
+                value.get("status").and_then(Value::as_str) == Some("native_permission_required")
+            }
+            SchemaName::VerifyReport => {
+                value.get("status").and_then(Value::as_str) == Some("native-permission-required")
+            }
+            SchemaName::ReviewVerdict | SchemaName::AuditVerdict => {
+                value.get("verdict").and_then(Value::as_str) == Some("NATIVE_PERMISSION_REQUIRED")
+            }
+            _ => false,
+        }
 }
 
 /// The terminal-state table (design, § Error Handling), in the order its rows must be read: an
@@ -3449,6 +3465,7 @@ fn schema_key(name: SchemaName) -> &'static str {
     match name {
         SchemaName::BuildResult => "build-result",
         SchemaName::ReviewVerdict => "review-verdict",
+        SchemaName::AuditVerdict => "audit-verdict",
         SchemaName::VerifyReport => "verify-report",
         SchemaName::FreeText => "free-text",
         SchemaName::DebateTurn => "debate-turn",

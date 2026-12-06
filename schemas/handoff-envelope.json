@@ -114,6 +114,7 @@
       "enum": [
         "build-result",
         "review-verdict",
+        "audit-verdict",
         "verify-report",
         "free-text",
         "debate-turn"

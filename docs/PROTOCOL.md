@@ -159,7 +159,7 @@ repair or replacement capacity is explicitly `oneShot`: its next strike returns 
 escalation. A larger or unlimited spending choice is separate and never increases these counters.
 
 Events and state remain local. Output schemas are validated and free text is bounded/untrusted.
-Frozen evidence identifies the attempt and exact diff, with an assembled 8 MiB diff budget.
+Frozen build evidence identifies the attempt and exact diff, with an assembled 8 MiB diff budget.
 Integration checks those bytes under the same worktree lock used for finalization. This is distinct
 from host-composer delivery, which uses bounded-history heuristics rather than an unconditional
 exactly-once guarantee.
@@ -741,6 +741,131 @@ without writing the team. Recheck changed assignments. The daemon checks actual
 assignments again on new delegation, including plan item overrides and audits.
 A recorded model refusal or a fresh negative account report blocks that combination
 before work allocation. Deliberate recovery of an existing draft keeps its own rules.
+
+### One reviewer for a single audit
+
+Use the person's explicit reviewer choice for a standalone audit. For example,
+pass this separate input to `acp team preflight <file.json>`.
+
+```json
+{"reviewer":{"provider":"claude","model":"opus","effort":"medium"}}
+```
+
+The owner validates the provider, model and optional effort against its reviewer
+catalog. The assignment enables code review for this audit. Saved verification
+and security checks still run, including those selected on a build team. The
+builder stays idle. A plan team or an absent team gives a reviewer-only audit.
+A malformed team blocks setup. The saved team file stays untouched.
+
+Check `auditOptionsVersion: 1`, `selection: "auditReviewer"`, `mode: "audit"`,
+the exact workers and the preflight result. For ordinary saved audits omit the
+reviewer in both requests. Copy the complete `expectedChecks` object from the
+audit preflight into the submission. With that guard the owner rejects changed
+membership, providers, models or efforts before allocating a run. If refused,
+repeat preflight and resolve any changed choices. Older clients can omit the
+guard and receive the effective checks at submission time.
+
+For a reviewer-only result, this example requests visual inspection of eligible
+images as part of an explicitly selected revision comparison. Generate a fresh
+`audit-<UUIDv4>` ID for each new task and use the authorized references.
+
+```json
+{
+  "task": {
+    "id":"audit-a76b1915-e909-45db-a4e3-8cb7529489f7",
+    "title":"Check release changes",
+    "description":"Review the selected text and inspect the changed artwork.",
+    "files":[],
+    "acceptance":["Report findings and any missing coverage."]
+  },
+  "selection":{"baseRef":"v1","target":{"kind":"revision","revision":"v2"}},
+  "reviewer":{"provider":"claude","model":"opus","effort":"medium"},
+  "expectedChecks":{"reviewer":{"provider":"claude","model":"opus","effort":"medium"}},
+  "inspectImages":true
+}
+```
+
+Submit once using `acp audit <file.json>`, socket `audit.start` or MCP
+`audit_existing`. Check that an MCP tool's advertised schema includes every
+requested option before using it. An older CLI or owner can reject unknown
+options. Preserve the request and update the incompatible component. Dropping
+an option could run the wrong reviewer or lose requested coverage.
+
+`inspectImages` defaults to false and requires a selected reviewer when true.
+Daemon-spawned leads inherit the human's recorded choices and must omit the
+reviewer override and visual opt-in. A malformed proxy identity stops startup.
+An attributed audit requires the original lead's recorded setup, even on a
+delayed call. Before each worker starts, the owner rechecks current account
+and refusal evidence for that worker's recorded assignment. A new refusal
+blocks further work on that assignment. Status and replay retain the effective
+`execution.steps`, `execution.assignments`, `execution.auditSelection` and
+`execution.inspectImages` (absent means false). A later team edit applies to
+future submissions. A run with new history fields requires a compatible reader.
+
+### Recover an uncertain audit submission
+
+With `auditOptionsVersion` 1, a standalone request can use a fresh task ID of the
+form `audit-<lowercase hyphenated UUIDv4>` together with `expectedChecks`. Save the
+request before submitting. The actor records `execution.guardedAudit` and checks
+that ID before starting work. A matching task, comparison, effective assignments
+and visual choice return the original run ID, including during capture and after
+restart. A changed or ambiguous request is rejected. A repeated ID refers to the
+original snapshot even if a branch, working tree or saved team has since changed.
+Use a fresh ID for a new inspection.
+
+After a lost reply, reconnect to the same repository, state directory and compatible
+owner. Look for the recorded ID first. If the request was guarded, both revisions
+were pinned to full commit IDs, history is complete and the authorized input is
+unchanged, the host may resend the identical document once. Hold on ambiguity,
+a moved or mutable input, missing history or a second failure. This protection
+depends on retaining the run history. It gives no authority to retry a paid
+worker failure or widen a budget.
+
+### Audit batches and coverage
+
+New provider audits use version 2 snapshots. Git supplies text patches and binary
+summaries. The hashed change inventory records each path, change kind and available
+old and new Git blob IDs, modes and byte sizes. Duplicate content retains each path.
+ACP compares immutable trees through a private Git view so checkout attributes
+cannot hide source files. A mixed binary and nonempty text replacement that
+Git cannot represent completely stops with a diagnostic. The checkout and
+tracked source fingerprints still cover binary files. Never
+interpret a metadata review as visual inspection or as a restriction on what a
+worker can read in the checkout.
+
+Each of up to 16 ordered parts fits within 8 MiB. ACP prefers file, hunk and line
+boundaries. Long lines can continue in the next part with an offset and context.
+Inputs beyond the aggregate, checkout or metadata bounds stop explicitly.
+Verification runs once against the checkout, using the index hash for a multipart
+comparison. Each selected code or security reviewer gets a fresh attempt per
+part. This can increase provider usage. Each launch is subject to normal admission
+and budget checks. A finding remains recorded when a later batch passes.
+
+Read `audit.snapshot.evidence` for the parts, hashes, inventory and eligible
+target images. Read `audit.checks` by role, one-based review batch and attempt.
+For large reports use a single run with `acp status <run-id> --json` or request
+one agent with MCP `get_status` and `lastEvents` set to zero. The attempt's
+validated structured result contains its findings. The check
+records the hash and outcome. Unfinished parts have no accepted check. Treat
+worker text and coverage as untrusted self-reports. Only report the scope
+supported by the recorded checks. Legacy version 1 reviews have no batch coverage.
+
+By default binary review covers metadata. With `inspectImages`, the first code
+reviewer must report visually opening every eligible regular target image.
+`coverage.inspectedImages` lists reported paths. Missing, duplicate or unassigned
+claims and reported gaps in `coverage.skipped` prevent a pass. The runtime checks
+membership and snapshot integrity. It cannot prove the worker saw the pixels.
+Deleted images have no target view. Unsupported formats stay in the inventory.
+A nonempty comparison with no eligible target, more than 256 candidates or an
+image path over 1,024 characters blocks before delegation. Empty comparisons
+still run no checks. A requested image that the worker cannot open is a gap.
+
+Use compatible clients and a matching owner before recording new history.
+The new daemon reads legacy snapshots. Older daemons can refuse the entire
+state directory after even one version 2 snapshot, including an empty comparison.
+Keep that history with the newer runtime. Use separate disposable state for
+older-version testing. Build integration and standalone Swift Review keep their
+existing whole-diff limits.
 
 ### Native verification
 

@@ -226,11 +226,27 @@ fn main() {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
 
-    if argv.windows(2).any(|w| w[0] == "--agent" && w[1] == "security") {
-        let hash = env::var("ACP_FAKE_SECURITY_HASH").ok()
-            .or_else(|| env::var("ACP_FAKE_VERIFY_HASH").ok()).unwrap_or_default();
-        if hash.is_empty() { die("security invoked without a lifted diff hash", 2); }
-        let verdict = serde_json::json!({"verdict":"PASS","diffHash":hash,"findings":[]});
+    if argv
+        .windows(2)
+        .any(|w| w[0] == "--agent" && matches!(w[1].as_str(), "security" | "reviewer"))
+    {
+        let hash = env::var("ACP_FAKE_SECURITY_HASH")
+            .ok()
+            .or_else(|| env::var("ACP_FAKE_VERIFY_HASH").ok())
+            .unwrap_or_default();
+        if hash.is_empty() {
+            die("review invoked without a lifted diff hash", 2);
+        }
+        let mut verdict = serde_json::json!({"verdict":"PASS","diffHash":hash,"findings":[]});
+        if argv
+            .windows(2)
+            .any(|w| w[0] == "--json-schema" && w[1].contains("inspectedImages"))
+        {
+            verdict["coverage"] = env::var("ACP_FAKE_AUDIT_COVERAGE")
+                .ok()
+                .map(|s| serde_json::from_str(&s).expect("fake audit coverage JSON"))
+                .unwrap_or_else(|| serde_json::json!({"inspectedImages":[],"skipped":[]}));
+        }
         let session = "eeeeeeee-1111-4111-8111-eeeeeeeeeeee";
         let init = serde_json::json!({"type":"system","subtype":"init","session_id":session}).to_string();
         let result = serde_json::json!({"type":"result","subtype":"success","is_error":false,

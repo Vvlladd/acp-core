@@ -16,6 +16,14 @@ operation and rechecks the actor state before recording a decision. Systems with
 macOS confirmation refuse these operations. This is a local interaction boundary. Protect the OS
 account, trusted desktop automation, runtime and state directory.
 
+Claude code and security reviewers receive only Read, Glob and Grep as built-in
+tools, with an empty strict MCP configuration. The CLI denies additional permission
+prompts. These tool restrictions do not provide kernel filesystem confinement.
+Managed policy may deny reads or require hooks. Only assign repositories and
+artifacts that the selected provider may inspect. Binary metadata controls the
+review patch, while the isolated checkout still contains tracked assets. A visual
+report is a worker assertion. ACP validates eligible paths, coverage and hashes.
+
 Claude and Codex sandbox behavior is provider- and version-specific. The spawned Codex lead is
 pinned to `codex-cli 0.171.0-alpha.13`. The writing-worker sandbox has a separate measurement
 baseline at `codex-cli 0.132.0` and Doctor warns on drift. Use the executable catalog and Doctor

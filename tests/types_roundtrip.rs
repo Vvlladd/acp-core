@@ -784,9 +784,9 @@ fn payloads() -> Vec<EventPayload> {
             version: 1, selection: agent_control_plane::workspace::git::audit::Selection { base_ref: "main".into(),
                 target: agent_control_plane::workspace::git::audit::Target::Revision { revision: "HEAD".into() } },
             base_sha: PRE_SHA.into(), tree_sha: POST_SHA.into(), worktree: WORKTREE.into(), diff_path: DIFF_PATH.into(),
-            diff_hash: DIFF_HASH.into(), files: vec!["src/adder.ts".into()], manifest_path: "/state/tracked-files.json".into(), manifest_hash: DIFF_HASH.into(), source_hash: DIFF_HASH.into(),
+            diff_hash: DIFF_HASH.into(), files: vec!["src/adder.ts".into()], manifest_path: "/state/tracked-files.json".into(), manifest_hash: DIFF_HASH.into(), source_hash: DIFF_HASH.into(), evidence: None,
         } },
-        EventPayload::AuditChecked { check: agent_control_plane::core::types::AuditCheck {
+        EventPayload::AuditChecked { check: agent_control_plane::core::types::AuditCheck { batch: None, coverage: None,
             attempt_id: attempt_id(), role: RoleName::Verifier, diff_hash: DIFF_HASH.into(),
             outcome: agent_control_plane::core::types::AuditOutcome::NothingToRun, summary: "No test command".into(),
         } },

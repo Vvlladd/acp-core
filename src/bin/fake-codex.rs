@@ -273,9 +273,44 @@ fn main() {
             }
         }
         _ => {
-            let lines = transcript_lines(files, invocation, diff_hash.as_deref());
+            let mut lines = transcript_lines(files, invocation, diff_hash.as_deref());
+            if parsed
+                .output_schema
+                .as_ref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .is_some_and(|schema| schema.contains("inspectedImages"))
+            {
+                for line in &mut lines {
+                    let Ok(mut event) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let Some(text) = event["item"]["text"].as_str() else {
+                        continue;
+                    };
+                    let Ok(mut verdict) = serde_json::from_str::<serde_json::Value>(text) else {
+                        continue;
+                    };
+                    if verdict.get("verdict").is_none() {
+                        continue;
+                    }
+                    verdict["coverage"] = env::var("ACP_FAKE_AUDIT_COVERAGE")
+                        .ok()
+                        .map(|s| serde_json::from_str(&s).expect("fake audit coverage JSON"))
+                        .unwrap_or_else(|| serde_json::json!({"inspectedImages":[],"skipped":[]}));
+                    event["item"]["text"] = verdict.to_string().into();
+                    *line = event.to_string();
+                }
+            }
             let split = (scenario == "split_line").then_some(SPLIT_LINE_INDEX);
-            stream(&lines, delay_ms, split);
+            if let Ok(path) = env::var("ACP_FAKE_REVIEW_WAIT_FILE") {
+                stream(&lines[..1], delay_ms, None);
+                while !std::path::Path::new(&path).exists() {
+                    sleep_ms(20);
+                }
+                stream(&lines[1..], delay_ms, None);
+            } else {
+                stream(&lines, delay_ms, split);
+            }
             write_last_message(parsed.last_message_file.as_deref(), &lines);
             process::exit(0);
         }

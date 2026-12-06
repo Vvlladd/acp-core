@@ -314,7 +314,9 @@ pub enum Cmd {
     },
     /// Audit existing changes with the selected checks and no builder or integration.
     Audit {
-        /// JSON document: {task, selection: {baseRef, target: {kind, revision?}}}.
+        /// JSON document with task, selection {baseRef, target}, optional one-run
+        /// reviewer {provider, model, effort?}, inspectImages boolean and
+        /// expectedChecks copied from team preflight to pin the enabled workers.
         file: PathBuf,
     },
     /// Debate another model: a read-only worker argues the other side, one round at a time.
@@ -653,7 +655,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
             call_socket(repo, method, params).await
         }
         Cmd::Audit { file } => {
-            let bytes = fs::read(&file)
+            let bytes = read_external_json(&file)
                 .with_context(|| format!("reading audit setup {}", file.display()))?;
             let args: mcp::server::AuditArgs =
                 serde_json::from_slice(&bytes).context("parsing audit setup")?;
@@ -1195,16 +1197,18 @@ impl mcp::server::Backend for SocketBackend {
 }
 
 async fn mcp_proxy(repo: Option<&Path>) -> anyhow::Result<i32> {
+    // Only absence means a standalone proxy. A damaged identity must never
+    // widen a spawned lead's authority to choose standalone audit options.
+    let lead_run_id = match std::env::var("ACP_LEAD_RUN_ID") {
+        Ok(value) => Some(value.parse().context("invalid ACP_LEAD_RUN_ID")?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => bail!("invalid ACP_LEAD_RUN_ID"),
+    };
     let places = Places::locate(repo).await?;
     let roles = load_roles(roles_file().as_deref()).context("loading the roles config")?;
     let backend = SocketBackend {
         socket: places.state_dir.join(SOCKET_FILE),
-        // T84: present only when `spawn_lead` put it here (`lead_mcp_config`'s `env` block) — a
-        // malformed or absent value is silently `None`, not a startup error: this proxy still
-        // works as every other door's (unattributed) MCP door either way.
-        lead_run_id: std::env::var("ACP_LEAD_RUN_ID")
-            .ok()
-            .and_then(|value| value.parse().ok()),
+        lead_run_id,
     };
     mcp::server::serve_backend(backend, roles).await?;
     Ok(EXIT_OK)

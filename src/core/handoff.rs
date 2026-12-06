@@ -391,6 +391,15 @@ pub fn build_reviewer_prompt(
     build_reviewer_prompt_with_external(task, diff_path, diff_hash, build, verify, None)
 }
 
+/// Batch reviewers have a separate schema and no builder or integration decision.
+pub(super) fn build_audit_review_prompt(task: &Task, path: &Path, hash: &str) -> String {
+    let path = serde_json::to_string(path).expect("recorded audit path");
+    finish_prompt(format!(
+        "Read the frozen audit batch at {path}. The batch diffHash is {hash}. Copy it verbatim into the audit verdict.\n\n{}",
+        task_block(task)
+    ), task)
+}
+
 /// Reviewer prompt with separately labelled human host evidence. The ordinary verifier report is
 /// retained, so a blocked worker outcome is never rewritten as a worker pass.
 #[must_use]
@@ -505,7 +514,7 @@ fn append_gate_repair(p: &mut String, repair: Option<&IntegrationGateRepair>) {
 pub fn make_envelope(a: &Attempt, agent: &AgentHandle, run: &Run) -> HandoffEnvelope {
     let result_path = a.result_path.clone().unwrap_or_default();
     let (head, head_truncated) = read_head(a.result_path.as_deref());
-    let kind = schema_for_role(agent.role);
+    let kind = attempt_schema(agent.role, Some(run));
 
     HandoffEnvelope {
         untrusted: True,
@@ -541,7 +550,14 @@ pub fn make_envelope(a: &Attempt, agent: &AgentHandle, run: &Run) -> HandoffEnve
 
 /// Which worker-output schema an envelope's `structured` was validated against. A lead handle —
 /// whose conversational turns carry no schema-bound deliverable — reports `free-text`.
-fn schema_for_role(role: RoleName) -> SchemaName {
+pub(super) fn attempt_schema(role: RoleName, run: Option<&Run>) -> SchemaName {
+    if matches!(role, RoleName::Reviewer | RoleName::Security)
+        && run
+            .and_then(|r| r.audit.as_ref())
+            .is_some_and(|a| a.snapshot.evidence.is_some())
+    {
+        return SchemaName::AuditVerdict;
+    }
     match role {
         RoleName::Reviewer | RoleName::Security => SchemaName::ReviewVerdict,
         RoleName::Verifier => SchemaName::VerifyReport,
@@ -558,6 +574,7 @@ fn schema_document(kind: SchemaName) -> String {
     match kind {
         SchemaName::BuildResult => "schemas/build-result.json".to_owned(),
         SchemaName::ReviewVerdict => "schemas/review-verdict.json".to_owned(),
+        SchemaName::AuditVerdict => "schemas/audit-verdict.json".to_owned(),
         SchemaName::VerifyReport => "schemas/verify-report.json".to_owned(),
         SchemaName::DebateTurn => "schemas/debate-turn.json".to_owned(),
         SchemaName::FreeText => "none".to_owned(),

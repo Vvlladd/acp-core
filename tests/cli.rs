@@ -1847,6 +1847,15 @@ fn team_preflight_routes_native_checks_and_rejects_exact_account_before_work() {
         );
         fs::write(&input, team.to_string()).unwrap();
         call(&["team", "set", path]).ok("restore selected builder");
+        let denied_override = json!({"task":loop_task("denied-override"), "reviewer":assignment,
+            "selection":{"baseRef":"HEAD","target":{"kind":"workingTree"}}});
+        fs::write(&input, denied_override.to_string()).unwrap();
+        let refusal = call(&["audit", path]);
+        assert!(
+            refusal.stderr.contains("account_unavailable"),
+            "{}",
+            refusal.stderr
+        );
         let inventory = call(&["worktree", "list"]);
         inventory.ok("read retained trees");
         assert_eq!(
@@ -2895,6 +2904,239 @@ fn up_lifecycle() {
 #[test]
 fn plan_submits_a_document_and_refuses_a_cycle() {
     common::with_shared_env(|| async { plan_door() });
+}
+
+#[test]
+fn audit_dispatch_rechecks_only_the_next_workers_recorded_assignment() {
+    common::with_shared_env(|| async {
+        install_fake_clis();
+        for deny_reviewer in [true, false] {
+            let state = short_dir();
+            let repo = repo_with_exclude();
+            let release = state.path().join("release-verifier");
+            configure_fakes(
+                repo.path(),
+                "pass",
+                &[("ACP_FAKE_WAIT_FILE", release.to_str().unwrap())],
+            );
+            fs::write(
+                repo.path().join(".git/info/exclude"),
+                ".acp/\n.acp-fake-*\n",
+            )
+            .unwrap();
+            fs::write(repo.path().join("existing.txt"), "selected change\n").unwrap();
+            let daemon = Daemon::start_no_mcp(state.path(), repo.path());
+            let mut wire = Wire::connect(&daemon.socket());
+            let verifier = json!({"provider":"claude","model":"haiku"});
+            let reviewer = json!({"provider":"codex","model":"gpt-6-astra"});
+            wire.call(
+                "team.set",
+                json!({"team":{
+                    "version":3,"name":"Audit","mode":"audit","roles":{"verifier":verifier}
+                }}),
+            )
+            .unwrap();
+            let out = wire
+                .call(
+                    "audit.start",
+                    json!({
+                        "task":loop_task("late-admission"), "reviewer":reviewer,
+                        "selection":{"baseRef":"HEAD","target":{"kind":"workingTree"}}
+                    }),
+                )
+                .unwrap();
+            let run: RunId = serde_json::from_value(out["runId"].clone()).unwrap();
+            wait_for("verifier started", LOOP_LIMIT, || {
+                let reg = Registry::open(state.path()).unwrap();
+                reg.run(&run)
+                    .unwrap()
+                    .agent_ids
+                    .iter()
+                    .any(|id| !reg.agent(id).unwrap().attempt_ids.is_empty())
+            });
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let assignment = if deny_reviewer { &reviewer } else { &verifier };
+            let report = wire.call(
+                "team.preflight",
+                json!({
+                    "reviewer":reviewer,
+                    "accounts":[{"assignment":assignment,"authMode":"subscription",
+                        "status":"unavailable","observedAtUnix":now}]
+                }),
+            );
+            fs::write(&release, "continue").unwrap();
+            assert_eq!(report.unwrap()["blocked"], true);
+            wait_for("audit terminal after account update", LOOP_LIMIT, || {
+                Registry::open(state.path())
+                    .unwrap()
+                    .run(&run)
+                    .unwrap()
+                    .status
+                    != RunStatus::Running
+            });
+            let reg = Registry::open(state.path()).unwrap();
+            let record = reg.run(&run).unwrap();
+            if deny_reviewer {
+                assert_eq!(record.status, RunStatus::Blocked);
+                assert!(record
+                    .blocked_reason
+                    .as_ref()
+                    .unwrap()
+                    .contains("account_unavailable"));
+                assert_eq!(
+                    record.agent_ids.len(),
+                    1,
+                    "refuse before creating a reviewer"
+                );
+            } else {
+                assert_eq!(record.status, RunStatus::Completed);
+                assert_eq!(record.agent_ids.len(), 2);
+            }
+        }
+    });
+}
+
+#[test]
+fn audit_reviewer_preflight_and_submission_preserve_saved_checks_and_team_bytes() {
+    common::with_shared_env(|| async {
+        let state = short_dir();
+        let repo = repo_with_exclude();
+        install_fake_clis();
+        configure_fakes(repo.path(), "pass", &[]);
+        fs::write(
+            repo.path().join(".git/info/exclude"),
+            ".acp/\n.acp-fake-*\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("existing.txt"), "selected change\n").unwrap();
+        let _daemon = Daemon::start_no_mcp(state.path(), repo.path());
+        let input = state.path().join("request.json");
+        let call = |args: &[&str], request: Value| {
+            fs::write(&input, request.to_string()).unwrap();
+            let mut args = args.to_vec();
+            args.push(input.to_str().unwrap());
+            acp(state.path(), repo.path(), &args)
+        };
+        let saved = json!({"version":3,"mode":"build","name":"Build","roles":{
+            "builder":{"provider":"claude","model":"sonnet"},
+            "verifier":{"provider":"claude","model":"haiku"},
+            "reviewer":{"provider":"codex","model":"gpt-6.1-terra"},
+            "security":{"provider":"codex","model":"gpt-6-astra"}
+        }});
+        call(&["team", "set"], saved.clone()).ok("save build team");
+        let path = state.path().join("team.json");
+        let before = fs::read(&path).unwrap();
+        let reviewer = json!({"provider":"claude","model":"opus","effort":"medium"});
+        let preflight = call(&["team", "preflight"], json!({"reviewer":reviewer}));
+        preflight.ok("preflight the exact audit");
+        let report: Value = serde_json::from_str(&preflight.stdout).unwrap();
+        assert_eq!(report["auditOptionsVersion"], 1);
+        assert_eq!(report["selection"], "auditReviewer");
+        assert_eq!(report["mode"], "audit");
+        let workers = report["workers"].as_array().unwrap();
+        assert_eq!(workers.len(), 3);
+        assert_eq!(workers[0]["role"], "verifier");
+        assert_eq!(workers[1]["role"], "reviewer");
+        assert_eq!(workers[1]["assignment"], reviewer);
+        assert_eq!(workers[2]["role"], "security");
+        let checks = &report["expectedChecks"];
+        assert_eq!(
+            checks,
+            &json!({
+                "reviewer":reviewer,
+                "verifier":saved["roles"]["verifier"],
+                "security":saved["roles"]["security"]
+            })
+        );
+
+        let selection = json!({"baseRef":"HEAD","target":{"kind":"workingTree"}});
+        let id = format!("audit-{}", uuid::Uuid::new_v4());
+        let request = |choice: Value| {
+            json!({"task":loop_task(&id),
+            "selection":selection,"reviewer":choice,"expectedChecks":checks})
+        };
+        for bad in [
+            Value::Null,
+            json!({"provider":"claude","model":"gpt-6.1-terra"}),
+            json!({"provider":"claude","model":"opus","effort":"max"}),
+        ] {
+            assert_ne!(
+                call(&["team", "preflight"], json!({"reviewer":bad})).code,
+                Some(0)
+            );
+            assert_ne!(call(&["audit"], request(bad)).code, Some(0));
+        }
+        assert_ne!(
+            call(
+                &["team", "preflight"],
+                json!({"reviewer":reviewer,"review":false})
+            )
+            .code,
+            Some(0)
+        );
+        // A second host changes the security assignment after preflight.
+        let mut changed = saved.clone();
+        changed["roles"]["security"]["effort"] = json!("high");
+        call(&["team", "set"], changed).ok("simulate concurrent team edit");
+        let refused = call(&["audit"], request(reviewer.clone()));
+        assert!(
+            refused.stderr.contains("expectedChecks"),
+            "{}",
+            refused.stderr
+        );
+        call(&["team", "set"], saved.clone()).ok("restore the preflight selection");
+        assert!(Registry::open(state.path())
+            .unwrap()
+            .state()
+            .runs
+            .is_empty());
+        let output = call(&["audit"], request(reviewer.clone()));
+        output.ok("audit with one-run reviewer");
+        let result: Value = serde_json::from_str(&output.stdout).unwrap();
+        let run: RunId = result["runId"].as_str().unwrap().parse().unwrap();
+        // Simulate losing the first reply while capture or review is still running.
+        let retry = call(&["audit"], request(reviewer.clone()));
+        retry.ok("recover the same run");
+        assert_eq!(
+            serde_json::from_str::<Value>(&retry.stdout).unwrap()["runId"],
+            result["runId"]
+        );
+        let mut conflict = request(reviewer.clone());
+        conflict["inspectImages"] = json!(true);
+        assert_ne!(call(&["audit"], conflict).code, Some(0));
+        wait_for("one-run review completed", LOOP_LIMIT, || {
+            Registry::open(state.path())
+                .unwrap()
+                .run(&run)
+                .is_some_and(|r| r.status != agent_control_plane::core::types::RunStatus::Running)
+        });
+        let registry = Registry::open(state.path()).unwrap();
+        let record = registry.run(&run).unwrap();
+        assert_eq!(registry.state().runs.len(), 1);
+        assert!(record.execution.as_ref().unwrap().guarded_audit);
+        assert_eq!(
+            record.status,
+            agent_control_plane::core::types::RunStatus::Completed
+        );
+        assert_eq!(
+            serde_json::to_value(&record.execution.as_ref().unwrap().assignments["reviewer"])
+                .unwrap(),
+            reviewer
+        );
+        assert_eq!(record.audit.as_ref().unwrap().checks.len(), 3);
+        let reviewer_agent = record
+            .agent_ids
+            .iter()
+            .map(|id| registry.agent(id).unwrap())
+            .find(|a| a.role == agent_control_plane::core::types::RoleName::Reviewer)
+            .unwrap();
+        assert_eq!(reviewer_agent.model, "opus");
+        assert!(record.gate_ids.is_empty());
+        assert_eq!(fs::read(path).unwrap(), before);
+    });
 }
 
 #[test]

@@ -1004,6 +1004,25 @@ pub struct SubmitPlanArgs {
 pub struct AuditArgs {
     pub task: Task,
     pub selection: crate::workspace::git::audit::Selection,
+    /// Explicitly authorized reviewer for this standalone audit only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::core::team::present_choice"
+    )]
+    #[schemars(with = "crate::core::team::Assignment")]
+    pub reviewer: Option<crate::core::team::Assignment>,
+    /// Copy expectedChecks from audit preflight to reject changes before submission.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::core::team::present_choice"
+    )]
+    #[schemars(with = "crate::core::team::ExpectedChecks")]
+    pub expected_checks: Option<crate::core::team::ExpectedChecks>,
+    /// Require visual inspection by the selected reviewer for this standalone audit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspect_images: bool,
 }
 
 /// The operation backend behind the one nine-tool MCP surface.
@@ -1056,7 +1075,17 @@ pub struct CoreBackend(CoreHandle);
 
 impl Backend for CoreBackend {
     async fn audit_existing(&self, args: AuditArgs) -> Result<PlanStartOut, CallToolResult> {
-        self.0.start_audit(args.task, args.selection, None).await.map_err(|err| fail(&err))
+        self.0
+            .start_guarded_audit(
+                args.task,
+                args.selection,
+                None,
+                args.reviewer,
+                args.inspect_images,
+                args.expected_checks,
+            )
+            .await
+            .map_err(|err| fail(&err))
     }
     fn check_connection(&self) -> impl Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
@@ -1215,7 +1244,7 @@ impl<B: Backend> AcpServer<B> {
     }
 
     #[tool(name = "audit_existing",
-        description = "Inspect existing changes without a builder. Requires an explicitly configured audit team and an explicit baseRef plus target: {kind: workingTree} or {kind: revision, revision: ref}. Captures an isolated snapshot, runs only selected checks and never integrates or repairs. Returns a runId; follow it with get_status. Input over 8 MiB of diff, unsupported submodules or unfreezable source is refused.",
+        description = "Inspect existing changes without a builder or integration. Supply explicit baseRef and target {kind: workingTree} or {kind: revision, revision: ref}. Standalone hosts may select an explicitly authorized reviewer for one audit, retaining saved verification and security checks, and set inspectImages for requested visual inspection. Use expectedChecks from preflight and a fresh audit-<UUIDv4> task ID for safe recovery. Spawned leads must use their recorded choices. Follow the returned runId with get_status and report coverage.",
         input_schema = input_schema::<AuditArgs>(), output_schema = output_schema::<PlanStartOut>()
     )]
     async fn audit_existing(&self, Parameters(args): Parameters<AuditArgs>) -> Result<Json<PlanStartOut>, CallToolResult> {

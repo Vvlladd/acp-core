@@ -45,6 +45,96 @@ const MAX_MESSAGES_PER_LINE: usize = 501;
 /// role cannot widen what the CLI itself permits (design, § Exact argv).
 const TOOLS: [&str; 6] = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"];
 
+// --allowedTools controls prompting. Only --tools restricts the built-in tool set.
+// Read remains available for the daemon's frozen patch and requested target images.
+// This profile is a CLI restriction, without a verified filesystem sandbox.
+const REVIEW_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
+const REVIEW_FLAGS: &[&str] = &[
+    "--permission-mode",
+    "dontAsk",
+    "--settings",
+    r#"{"disableAllHooks":true}"#,
+    "--disable-slash-commands",
+    "--tools",
+    "Read",
+    "Glob",
+    "Grep",
+    "--allowedTools",
+    "Read",
+    "Glob",
+    "Grep",
+    "--disallowedTools",
+    "Bash",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "mcp__*",
+    "--strict-mcp-config",
+    "--mcp-config",
+    r#"{"mcpServers":{}}"#,
+];
+
+fn is_review(role: RoleName) -> bool {
+    matches!(role, RoleName::Reviewer | RoleName::Security)
+}
+
+/// Verify the entire review argv shape at the spawn boundary. Checking for the presence
+/// of a safe list alone would permit a second flag or inline agent to widen access.
+pub(crate) fn safe_review_argv(argv: &[String], role: RoleName) -> bool {
+    let words: Vec<_> = argv.iter().map(String::as_str).collect();
+    let ["-p", prompt, rest @ ..] = words.as_slice() else {
+        return false;
+    };
+    if prompt.starts_with('-') {
+        return false;
+    }
+    let rest = match rest {
+        ["--resume", id, rest @ ..] if !id.starts_with('-') => rest,
+        rest => rest,
+    };
+    let ["--model", model, rest @ ..] = rest else {
+        return false;
+    };
+    let rest = match rest {
+        ["--effort", effort, rest @ ..] if !effort.starts_with('-') => rest,
+        rest => rest,
+    };
+    let ["--setting-sources", "project", "--agents", agents, "--agent", name, rest @ ..] = rest
+    else {
+        return false;
+    };
+    let ["--output-format", "stream-json", "--verbose", "--json-schema", schema, rest @ ..] = rest
+    else {
+        return false;
+    };
+    let ["--max-turns", turns, "--max-budget-usd", budget, flags @ ..] = rest else {
+        return false;
+    };
+    if *name != role_key(role)
+        || !is_review(role)
+        || flags != REVIEW_FLAGS
+        || model.starts_with('-')
+        || !schema.starts_with('{')
+        || turns.parse::<u32>().is_err()
+        || budget.parse::<f64>().is_err()
+    {
+        return false;
+    }
+    let Ok(definition) = serde_json::from_str::<Value>(agents) else {
+        return false;
+    };
+    let inline = &definition[*name];
+    let (Some(description), Some(prompt)) =
+        (inline["description"].as_str(), inline["prompt"].as_str())
+    else {
+        return false;
+    };
+    *agents
+        == json_token(&json!({(*name): {
+            "description": description, "prompt": prompt, "tools": REVIEW_TOOLS, "model": model,
+        }}))
+}
+
 /// What `claude` writes to stderr when it cannot authenticate, matched case-insensitively and
 /// anywhere in the head of `stderr.log` (design, § Error Handling → `provider_unauthenticated`).
 ///
@@ -277,9 +367,24 @@ fn plan(req: &SpawnRequest<'_>, extra: &[String]) -> SpawnPlan {
         req.max_turns.to_string(),
         "--max-budget-usd".to_string(),
         req.spawn_budget_usd.to_string(),
-        "--permission-mode".to_string(),
-        "acceptEdits".to_string(),
     ]);
+    if is_review(req.role.role) {
+        argv.extend(REVIEW_FLAGS.iter().map(|flag| (*flag).to_owned()));
+    } else {
+        append_session_tools(&mut argv, req);
+    }
+    SpawnPlan {
+        required_version: None,
+        file: PathBuf::from(PROGRAM),
+        argv,
+        cwd: req.cwd.to_path_buf(),
+        env: super::base_env(),
+        write_files: Vec::new(),
+    }
+}
+
+fn append_session_tools(argv: &mut Vec<String>, req: &SpawnRequest<'_>) {
+    argv.extend(["--permission-mode".to_owned(), "acceptEdits".to_owned()]);
     // Variadic flags last (design, § Exact argv). Nothing positional may follow them, so the final
     // token of every plan is a flag value.
     argv.push("--allowedTools".to_string());
@@ -297,16 +402,6 @@ fn plan(req: &SpawnRequest<'_>, extra: &[String]) -> SpawnPlan {
         "--mcp-config".to_string(),
         mcp_config,
     ]);
-
-    SpawnPlan {
-        required_version: None,
-        file: PathBuf::from(PROGRAM),
-        argv,
-        cwd: req.cwd.to_path_buf(),
-        env: super::base_env(),
-        // Claude needs nothing on disk: the role and the schema both travel inline.
-        write_files: Vec::new(),
-    }
 }
 
 /// The inline role definition (V3). `description`/`tools` fall back to what the CLI would otherwise
@@ -329,8 +424,8 @@ fn agents_json(role: &RoleSpec, role_prompt: &str, model: &str) -> String {
 }
 
 fn role_tools(role: &RoleSpec) -> Vec<String> {
-    if role.role == RoleName::Security {
-        return ["Read", "Glob", "Grep"].into_iter().map(String::from).collect();
+    if is_review(role.role) {
+        return REVIEW_TOOLS.into_iter().map(String::from).collect();
     }
     role.tools
         .clone()

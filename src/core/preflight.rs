@@ -141,6 +141,7 @@ fn enabled(execution: &RunExecution) -> impl Iterator<Item = (RoleName, &Assignm
         (RoleName::Verifier, execution.steps.verify),
         (RoleName::Reviewer, execution.steps.review),
         (RoleName::Security, execution.steps.security),
+        (RoleName::Debater, execution.mode == RunMode::Debate),
     ]
     .into_iter()
     .filter_map(move |(role, selected)| {

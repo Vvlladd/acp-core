@@ -317,6 +317,9 @@ pub enum Cmd {
         /// JSON document: {task, selection: {baseRef, target: {kind, revision?}}}.
         file: PathBuf,
     },
+    /// Debate another model: a read-only worker argues the other side, one round at a time.
+    #[command(subcommand)]
+    Debate(DebateCmd),
     /// Local Swift/SwiftUI review. Requires a running daemon and no provider account.
     Review {
         #[command(subcommand)]
@@ -370,6 +373,20 @@ pub enum GateCmd {
         /// Read the private terminal claim from the file created at submission.
         #[arg(long, value_name = "PATH")]
         claim_file: Option<PathBuf>,
+    },
+}
+
+/// `acp debate …`. Rounds use `acp await <agent-id>` and `acp send <agent-id> <rebuttal>`.
+#[derive(clap::Subcommand, Debug)]
+pub enum DebateCmd {
+    /// Start a debate (socket `debate.start`). Prints `{runId, agentId, round, rounds}`.
+    Start {
+        /// JSON: {topic, hostPosition?, opponent: {provider, model, effort?}, rounds?, runBudgetUsd?}.
+        file: PathBuf,
+    },
+    /// End a debate when no turn is running (socket `debate.end`).
+    End {
+        run_id: String,
     },
 }
 
@@ -642,6 +659,16 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
                 serde_json::from_slice(&bytes).context("parsing audit setup")?;
             call_socket(repo, "audit.start", serde_json::to_value(args)?).await
         }
+        Cmd::Debate(DebateCmd::Start { file }) => {
+            let bytes = fs::read(&file)
+                .with_context(|| format!("reading debate request {}", file.display()))?;
+            let request: agent_control_plane::core::DebateRequest =
+                serde_json::from_slice(&bytes).context("parsing debate request")?;
+            call_debate(repo, "debate.start", serde_json::to_value(request)?).await
+        }
+        Cmd::Debate(DebateCmd::End { run_id }) => {
+            call_debate(repo, "debate.end", json!({ "runId": run_id })).await
+        }
         Cmd::Await {
             agent_id,
             timeout_sec,
@@ -686,6 +713,29 @@ async fn call_socket(repo: Option<&Path>, method: &str, params: Value) -> anyhow
     let result = client.call(method, params).await?;
     print_json(&result)?;
     Ok(EXIT_OK)
+}
+
+/// A debate call that names an older daemon plainly instead of echoing `unknown method`.
+async fn call_debate(repo: Option<&Path>, method: &str, params: Value) -> anyhow::Result<i32> {
+    let places = Places::locate(repo).await?;
+    let mut client = Client::connect(&places.state_dir.join(SOCKET_FILE)).await?;
+    match client.call_structured(method, params).await {
+        Ok(result) => {
+            print_json(&result)?;
+            Ok(EXIT_OK)
+        }
+        Err(ClientCallError::Rpc { message, .. }) if message.starts_with("unknown method") => bail!(
+            "the running daemon does not support debates. Update it once its current work finishes; \
+             do not stop a daemon other clients are using"
+        ),
+        Err(ClientCallError::Rpc { method, message, data }) => {
+            match data.as_ref().and_then(|data| data["code"].as_str()) {
+                Some(code) => bail!("{method} rejected ({code}): {message}"),
+                None => bail!("{method} rejected: {message}"),
+            }
+        }
+        Err(ClientCallError::Transport(err)) => Err(err),
+    }
 }
 
 async fn submit_with_terminal_claim(repo: Option<&Path>, method: &str, params: Value, claim_path: Option<&Path>) -> anyhow::Result<i32> {

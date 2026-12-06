@@ -413,6 +413,7 @@ fn role_key(role: RoleName) -> &'static str {
         RoleName::Reviewer => "reviewer",
         RoleName::Verifier => "verifier",
         RoleName::Security => "security",
+        RoleName::Debater => "debater",
     }
 }
 

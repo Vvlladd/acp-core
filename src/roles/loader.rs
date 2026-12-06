@@ -74,6 +74,10 @@ const EMBEDDED_PROMPTS: &[(&str, &str)] = &[
         "prompts/verifier-worker.md",
         include_str!("../../roles/prompts/verifier-worker.md"),
     ),
+    (
+        "prompts/debater-worker.md",
+        include_str!("../../roles/prompts/debater-worker.md"),
+    ),
 ];
 
 /// The embedded config, parsed and hash-verified once (design: "cached in `OnceLock`"). Only a

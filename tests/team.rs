@@ -1466,3 +1466,35 @@ fn a_v2_subset_is_captured_on_run_created_and_shapes_the_spawns() {
         door.stop().await.expect("the door stopped");
     });
 }
+
+/// A debate is started by `debate.start` with a per-debate opponent, never by a saved team, and the
+/// setup catalog does not offer the debater as a team role (design-debate.md, Compatibility).
+#[test]
+fn saved_teams_cannot_claim_debates_and_the_catalog_omits_the_debater() {
+    let issues = validate_team(
+        &cfg(),
+        &team_of(json!({
+            "version": 3,
+            "mode": "debate",
+            "name": "a saved debate",
+            "roles": { "reviewer": { "provider": "codex", "model": "gpt-6-astra" } }
+        })),
+    )
+    .expect_err("a saved team cannot use the debate mode");
+    assert!(
+        issues.iter().any(|issue| issue.code == TeamIssueCode::InvalidMode
+            && issue.detail.contains("acp debate start")),
+        "{issues:?}"
+    );
+
+    let available = BTreeMap::from([(ProviderName::Claude, true), (ProviderName::Codex, true)]);
+    let answer = serde_json::to_value(roles_list(&cfg(), &available)).expect("json");
+    assert!(
+        answer["roles"]
+            .as_array()
+            .expect("roles")
+            .iter()
+            .all(|role| role["name"] != "debater"),
+        "{answer}"
+    );
+}

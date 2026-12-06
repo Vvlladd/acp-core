@@ -79,6 +79,7 @@ fn role_label(role: RoleName) -> &'static str {
         RoleName::Verifier => "verifier",
         RoleName::Reviewer => "reviewer",
         RoleName::Security => "security",
+        RoleName::Debater => "debater",
     }
 }
 
@@ -187,6 +188,20 @@ fn reply_text(role: RoleName, value: &Value) -> Option<String> {
                     lines.push(fix);
                 }
             }
+            lines
+        }
+        RoleName::Debater => {
+            let mut lines = vec![
+                value.get("position")?.as_str()?,
+                value.get("argument")?.as_str()?,
+            ];
+            lines.extend(
+                value
+                    .get("concessions")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str),
+            );
             lines
         }
         RoleName::Lead => return None,

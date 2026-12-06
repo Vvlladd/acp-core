@@ -64,6 +64,7 @@ use crate::workspace::git::{self, GitError};
 
 pub use crate::core::gates::{CoreError, GateResolution};
 pub use crate::core::types::Actor;
+pub use r#loop::debate::{DebateEnded, DebateRequest, DebateStarted};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -226,6 +227,14 @@ pub enum Command {
     AuditCaptured {
         run: RunId,
         result: Result<git::audit::Snapshot, GitError>,
+    },
+    DebateStart {
+        request: DebateRequest,
+        reply: Reply<DebateStarted>,
+    },
+    DebateEnd {
+        run: RunId,
+        reply: Reply<DebateEnded>,
     },
     AuditValidated {
         run: RunId,
@@ -929,6 +938,14 @@ impl Core {
             }
             Command::AuditCaptured { run, result } => {
                 self.audit_captured(run, result);
+                self.after_turn().await;
+            }
+            Command::DebateStart { request, reply } => {
+                let _ = reply.send(self.start_debate(request));
+                self.after_turn().await;
+            }
+            Command::DebateEnd { run, reply } => {
+                let _ = reply.send(self.end_debate(run));
                 self.after_turn().await;
             }
             Command::AuditValidated { run, result } => {
@@ -2307,6 +2324,22 @@ impl CoreHandle {
 
     pub async fn start_audit(&self, task: Task, selection: git::audit::Selection, caller_run_id: Option<RunId>) -> Result<PlanStartOut, CoreError> {
         self.ask(|reply| Command::AuditStart { task, selection, caller_run_id, reply }).await
+    }
+
+    /// Starts a host-to-worker debate (`debate.start`).
+    ///
+    /// # Errors
+    /// The request's policy refusal, or [`CoreError::Unavailable`].
+    pub async fn start_debate(&self, request: DebateRequest) -> Result<DebateStarted, CoreError> {
+        self.ask(|reply| Command::DebateStart { request, reply }).await
+    }
+
+    /// Ends a debate the host is finished with (`debate.end`).
+    ///
+    /// # Errors
+    /// A refusal for a run that is not a debate or a turn still running, or [`CoreError::Unavailable`].
+    pub async fn end_debate(&self, run: RunId) -> Result<DebateEnded, CoreError> {
+        self.ask(|reply| Command::DebateEnd { run, reply }).await
     }
 
     /// Starts a B3 plan through the actor (socket, MCP `submit_plan`, or the CLI).

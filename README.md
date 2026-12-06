@@ -43,6 +43,8 @@ and run `acp doctor --repo /absolute/path/to/your/repository` before delegating.
 - Freeze review evidence and offer human approval by default. An explicitly authorized lead can
   decide plans and authorize one verified local commit per integration gate.
 - Run standalone advisory Swift Review using the bundled, locally sandboxed analyzer.
+- [Debate another model](#debate-another-model): the host argues one side and a read-only
+  worker from the other provider argues the other, until the host stops it. Unreleased.
 
 ### December preview (CLI 0.1.1)
 
@@ -75,6 +77,42 @@ approval workflow. This grant applies to ACP run decisions independently of QRSP
 
 The public core provides the CLI and daemon contract. The optional browser and Mac interfaces
 are maintained separately. Downloaded previews may predate these capabilities.
+
+### Debate another model
+
+Unreleased: not in the December preview. `acp debate start <file.json>` starts a read-only
+**debater** from a per-debate opponent, usually the other provider: Claude Code debates a Codex
+model and Codex debates a Claude model. The host conversation argues its side through
+`acp await` and `acp send` until it decides to stop, unless the person sets `rounds` or
+`runBudgetUsd`. The debater works in an empty private directory with no repository, MCP server,
+gate or commit, and each turn is a schema-checked `debate-turn`. `acp debate end <run-id>` closes it. A state directory that
+holds a debate needs a build with debates. [Protocol](docs/PROTOCOL.md#debates) ·
+[Design](docs/design-debate.md) · host skill `acp-debate` in the [plugin](https://github.com/Vvlladd/acp-plugin)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Host as Host conversation (Claude Code or Codex)
+    participant CLI as acp CLI
+    participant Core as Daemon core
+    participant Worker as Debater (other provider, read-only)
+    Host->>CLI: acp debate start debate.json
+    CLI->>Core: debate.start (topic, position, opponent, rounds, budget)
+    Core->>Core: Validate catalog, admission and budget, record run (mode debate)
+    Core->>Worker: Turn 1 with checked argv
+    Worker-->>Core: debate-turn JSON (schema-validated)
+    Host->>CLI: acp await agent
+    CLI-->>Host: Bounded head of the turn
+    loop Until the round limit, convergence or end
+        Host->>CLI: acp send agent rebuttal
+        CLI->>Core: send_message (round check, framed as argument data)
+        Core->>Worker: Resume the provider session
+        Worker-->>Core: Next debate-turn JSON
+        Host->>CLI: acp await agent
+    end
+    Host->>CLI: acp debate end run
+    CLI->>Core: debate.end, run Completed
+```
 
 ## Architecture
 

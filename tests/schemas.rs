@@ -22,8 +22,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_control_plane::core::types::{
-    require_all_properties, strip_dollar_schema, BuildResult, HandoffEnvelope, ReviewVerdict,
-    Severity, VerifyReport,
+    require_all_properties, strip_dollar_schema, BuildResult, DebateTurn, HandoffEnvelope,
+    ReviewVerdict, Severity, VerifyReport,
 };
 use schemars::schema_for;
 use serde_json::{json, Value};
@@ -32,6 +32,7 @@ const BUILD_RESULT: &str = "schemas/build-result.json";
 const REVIEW_VERDICT: &str = "schemas/review-verdict.json";
 const HANDOFF_ENVELOPE: &str = "schemas/handoff-envelope.json";
 const VERIFY_REPORT: &str = "schemas/verify-report.json";
+const DEBATE_TURN: &str = "schemas/debate-turn.json";
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 
@@ -66,6 +67,12 @@ fn generated() -> Vec<(&'static str, Value)> {
             VERIFY_REPORT,
             require_all_properties(strip_dollar_schema(
                 serde_json::to_value(schema_for!(VerifyReport)).expect("VerifyReport schema"),
+            )),
+        ),
+        (
+            DEBATE_TURN,
+            require_all_properties(strip_dollar_schema(
+                serde_json::to_value(schema_for!(DebateTurn)).expect("DebateTurn schema"),
             )),
         ),
         (

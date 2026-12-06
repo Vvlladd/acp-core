@@ -287,6 +287,38 @@
         "Glob",
         "Grep"
       ]
+    },
+    "debater": {
+      "role": "debater",
+      "provider": "codex",
+      "models": [
+        "fable",
+        "opus",
+        "sonnet",
+        "haiku",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna"
+      ],
+      "defaultModel": "gpt-6.2-sol",
+      "writes": false,
+      "description": "Debates one topic with the host conversation, read-only, one schema-bound turn at a time.",
+      "sandboxMode": "read-only",
+      "promptFile": "prompts/debater-worker.md",
+      "promptSha256": "09045db824325322266346a1c2491e7e6ffd7f6e591e2660d679f520f4f3c1be",
+      "tools": [
+        "Read",
+        "Glob",
+        "Grep"
+      ],
+      "maxTurns": 8,
+      "spawnBudgetUsd": 0.5,
+      "resultSchema": "debate-turn",
+      "allowedDelegations": []
     }
   }
 }

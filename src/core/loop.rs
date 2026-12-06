@@ -43,7 +43,7 @@ use crate::core::team::{self, Effort, ValidTeam};
 use crate::core::types::{
     require_all_properties, strip_dollar_schema, Actor, AgentId, AgentStatus, AttemptError, AttemptId,
     AttemptKind, AttemptStatus, BudgetContinuationAction, BuildResult, BuildStatus, CancelBy,
-    DelegatedTarget, ErrorCode, Event, EventPayload, ExternalVerificationEvidence, False, GateId, GateKind, GateStatus, LineageId,
+    DebateTurn, DelegatedTarget, ErrorCode, Event, EventPayload, ExternalVerificationEvidence, False, GateId, GateKind, GateStatus, LineageId,
     LoopBranch, LoopState,
     MessageRole, Origin, ProviderName, ReviewFinding, ReviewVerdict, RoleName, RolesConfig, Run,
     RunExecution, RunId, RunMode, RunStatus, RunSteps, SchemaName, Severity, Task, Verdict,
@@ -74,6 +74,8 @@ fn budget_spawn_action(mut err: PolicyError, agent: AgentId, attempt: AttemptId)
 
 #[path = "audit.rs"]
 pub mod audit;
+#[path = "debate.rs"]
+pub mod debate;
 #[path = "security.rs"]
 pub(crate) mod security;
 
@@ -263,6 +265,9 @@ fn branch_of(role: RoleName, status: AttemptStatus, error: Option<&AttemptError>
         // B1: role first, like the reviewer row above — a verifier's crash, timeout or success
         // all land in `Branch::Verify`; the builder is never struck for a verifier's *failure*.
         _ if role == RoleName::Verifier => Branch::Verify,
+        // A debater turn is handled by the debate module before this table is read. Should one
+        // ever reach it, it must not enter the builder's freeze/review path or take a strike.
+        _ if role == RoleName::Debater => Branch::Lead,
         AttemptStatus::Succeeded => Branch::Review,
         _ => Branch::Strike,
     }
@@ -1487,6 +1492,25 @@ impl Core {
                         .into(),
             };
         }
+        let prompt = if role == RoleName::Debater {
+            match self.debate_followup(&run, agent, msg) {
+                Ok(prompt) => prompt,
+                Err(err) => {
+                    self.registry.audit(AuditEntry::new(
+                        "send_message",
+                        err.code.as_str(),
+                        &err.reason,
+                        agent.to_string(),
+                    ));
+                    return SendResult::Rejected {
+                        code: err.code,
+                        reason: err.reason,
+                    };
+                }
+            }
+        } else {
+            msg.to_string()
+        };
         let spawn_cap = self
             .roles
             .roles
@@ -1513,7 +1537,7 @@ impl Core {
         }
 
         let attempt = AttemptId::new_v4();
-        match self.resume_attempt(*agent, attempt, msg.to_string(), spawn_cap,
+        match self.resume_attempt(*agent, attempt, prompt, spawn_cap,
             (role != RoleName::Lead).then(|| (sender, display.to_owned()))) {
             Ok(()) => {
                 // The human's half of a lead conversation becomes durable the moment it is
@@ -1803,6 +1827,16 @@ impl Core {
         {
             self.mark_idle(&attempt);
             self.audit_attempt_finished(attempt);
+            return;
+        }
+        if self
+            .registry
+            .attempt(&attempt)
+            .and_then(|a| self.registry.run(&a.run_id))
+            .is_some_and(debate::is_debate)
+        {
+            self.mark_idle(&attempt);
+            self.debate_attempt_finished(attempt);
             return;
         }
         // Classify before building the snapshot: the "nothing to do" answer is reached on every
@@ -2688,6 +2722,12 @@ impl Core {
                 }
                 _ => handoff::build_builder_prompt(&task, &schema_hint(role)),
             },
+            RoleName::Debater => {
+                let Some(prompt) = self.debate_opening_prompt(&run) else {
+                    return;
+                };
+                prompt
+            }
         };
 
         let Some(spawn) = self.spawn_for_agent(agent, attempt, prompt) else {
@@ -2697,6 +2737,13 @@ impl Core {
             );
             return;
         };
+        if role == RoleName::Debater {
+            if let Err(err) = self.start_attempt(spawn) {
+                let reason = format!("the opening turn could not start: {}", err.reason);
+                self.finish_debate(&run, RunStatus::Failed, &reason);
+            }
+            return;
+        }
         if let Err(err) = self.start_attempt(spawn) {
             self.block_action(
                 &run,
@@ -6019,6 +6066,7 @@ fn schema_of(role: RoleName) -> SchemaName {
         RoleName::Verifier => SchemaName::VerifyReport,
         RoleName::Builder => SchemaName::BuildResult,
         RoleName::Lead => SchemaName::FreeText,
+        RoleName::Debater => SchemaName::DebateTurn,
     }
 }
 
@@ -6028,6 +6076,7 @@ fn schema_key(name: SchemaName) -> &'static str {
         SchemaName::ReviewVerdict => "review-verdict",
         SchemaName::VerifyReport => "verify-report",
         SchemaName::FreeText => "free-text",
+        SchemaName::DebateTurn => "debate-turn",
     }
 }
 
@@ -6038,12 +6087,14 @@ fn schema_doc(name: SchemaName) -> Arc<Value> {
     static BUILD_RESULT: OnceLock<Arc<Value>> = OnceLock::new();
     static REVIEW_VERDICT: OnceLock<Arc<Value>> = OnceLock::new();
     static VERIFY_REPORT: OnceLock<Arc<Value>> = OnceLock::new();
+    static DEBATE_TURN: OnceLock<Arc<Value>> = OnceLock::new();
     // Free text has no document: nothing is handed to a CLI and nothing is validated.
     static FREE_TEXT: OnceLock<Arc<Value>> = OnceLock::new();
     let cell = match name {
         SchemaName::BuildResult => &BUILD_RESULT,
         SchemaName::ReviewVerdict => &REVIEW_VERDICT,
         SchemaName::VerifyReport => &VERIFY_REPORT,
+        SchemaName::DebateTurn => &DEBATE_TURN,
         SchemaName::FreeText => return Arc::clone(FREE_TEXT.get_or_init(|| Arc::new(Value::Null))),
     };
     Arc::clone(cell.get_or_init(|| {
@@ -6051,6 +6102,7 @@ fn schema_doc(name: SchemaName) -> Arc<Value> {
             SchemaName::BuildResult => serde_json::to_value(schemars::schema_for!(BuildResult)),
             SchemaName::ReviewVerdict => serde_json::to_value(schemars::schema_for!(ReviewVerdict)),
             SchemaName::VerifyReport => serde_json::to_value(schemars::schema_for!(VerifyReport)),
+            SchemaName::DebateTurn => serde_json::to_value(schemars::schema_for!(DebateTurn)),
             SchemaName::FreeText => unreachable!("free text returned above"),
         };
         Arc::new(require_all_properties(strip_dollar_schema(
@@ -6101,6 +6153,7 @@ fn role_key(role: RoleName) -> &'static str {
         RoleName::Reviewer => "reviewer",
         RoleName::Verifier => "verifier",
         RoleName::Security => "security",
+        RoleName::Debater => "debater",
     }
 }
 

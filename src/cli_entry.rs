@@ -209,6 +209,8 @@ impl<R: BufRead, W: Write> Dialogue<R, W> {
                 RunMode::Build => "Build changes, then ask you to review before integration",
                 RunMode::Plan => "Plan and discuss; no code changes",
                 RunMode::Audit => "Audit selected existing work; no integration",
+                // Setup derives its mode from worker choices and never selects a debate.
+                RunMode::Debate => "Debate another model; no code changes",
             }
         )?;
         writeln!(

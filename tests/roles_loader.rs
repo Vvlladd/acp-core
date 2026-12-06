@@ -76,6 +76,7 @@ fn roles_copy() -> TempDir {
         (REVIEWER_PROMPT, "reviewer-worker.md"),
         (VERIFIER_PROMPT, "verifier-worker.md"),
         ("roles/prompts/security-worker.md", "security-worker.md"),
+        ("roles/prompts/debater-worker.md", "debater-worker.md"),
     ] {
         fs::write(dir.path().join("prompts").join(name), read_repo(rel)).expect("prompt");
     }

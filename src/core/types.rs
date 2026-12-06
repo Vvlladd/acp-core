@@ -206,6 +206,7 @@ pub enum ProviderName {
 /// conversational session); `Builder`/`Reviewer`/`Verifier`/`Security` are workers. `Verifier` (B1) is only
 /// ever started by the control plane itself, between a builder's success and the review — it is
 /// deliberately absent from `DelegatableRole` on both doors, as is the optional Security check.
+/// `Debater` is a read-only worker started only by `debate.start`, never by delegation.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum RoleName {
@@ -214,6 +215,7 @@ pub enum RoleName {
     Reviewer,
     Verifier,
     Security,
+    Debater,
 }
 
 /// The speaker carried by an `agent.message` event. Closed: accepting arbitrary strings here
@@ -421,6 +423,7 @@ pub enum SchemaName {
     ReviewVerdict,
     VerifyReport,
     FreeText,
+    DebateTurn,
 }
 
 /// Whether a cost figure came from the provider itself or from our rate table.
@@ -505,6 +508,9 @@ pub enum LoopBranch {
     /// gate opened directly). Appended for wire stability.
     #[serde(rename = "verify")]
     Verify,
+    /// A debater turn ended. The debate stays open for the host's next round, or ends.
+    #[serde(rename = "debate")]
+    Debate,
 }
 
 /// Who drove a state change through a door: the MCP channel, or a socket client (the human path).
@@ -632,6 +638,17 @@ pub enum RunMode {
     Build,
     Plan,
     Audit,
+    /// A host-to-worker debate started by `debate.start`. Never a saved-team mode.
+    Debate,
+}
+
+/// The round limit a debate run was created with, recorded once in `run.created`. `None` means no
+/// limit: the host decides when the debate ends.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DebateSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<u8>,
 }
 
 /// Choices captured before a run announces any worker. Saved-team edits apply only to later
@@ -658,6 +675,9 @@ pub struct RunExecution {
     pub version: u32,
     pub mode: RunMode,
     pub assignments: std::collections::BTreeMap<String, crate::core::team::Assignment>,
+    /// Present only on `mode: debate` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debate: Option<DebateSettings>,
 }
 
 /// A run: one task, its base commit, its agents, gates and lineages.
@@ -1246,6 +1266,24 @@ pub struct VerifyReport {
     /// discarded: it cannot be shown to be about the state you were asked to verify.
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     pub diff_hash: String,
+}
+
+/// One debater turn (`schemas/debate-turn.json`). Every string is worker-authored and untrusted.
+/// The caps keep a whole turn inside the bounded `await_result` head.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DebateTurn {
+    /// Your current position in one sentence.
+    #[schemars(length(min = 1, max = 300))]
+    pub position: String,
+    /// Your reasoning for this turn.
+    #[schemars(length(min = 1, max = 2400))]
+    pub argument: String,
+    /// Points from the other side that you now accept. Empty when there are none.
+    #[schemars(length(max = 5), inner(length(min = 1, max = 200)))]
+    pub concessions: Vec<String>,
+    /// True only when you no longer disagree with the other side's latest position.
+    pub converged: bool,
 }
 
 /// Whether one host-side command actually ran and what it established.

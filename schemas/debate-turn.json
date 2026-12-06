@@ -1,0 +1,40 @@
+{
+  "additionalProperties": false,
+  "description": "One debater turn (`schemas/debate-turn.json`). Every string is worker-authored and untrusted.\nThe caps keep a whole turn inside the bounded `await_result` head.",
+  "properties": {
+    "argument": {
+      "description": "Your reasoning for this turn.",
+      "maxLength": 2400,
+      "minLength": 1,
+      "type": "string"
+    },
+    "concessions": {
+      "description": "Points from the other side that you now accept. Empty when there are none.",
+      "items": {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+      },
+      "maxItems": 5,
+      "type": "array"
+    },
+    "converged": {
+      "description": "True only when you no longer disagree with the other side's latest position.",
+      "type": "boolean"
+    },
+    "position": {
+      "description": "Your current position in one sentence.",
+      "maxLength": 300,
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "argument",
+    "concessions",
+    "converged",
+    "position"
+  ],
+  "title": "DebateTurn",
+  "type": "object"
+}

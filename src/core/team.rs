@@ -333,6 +333,10 @@ pub fn validate_team(cfg: &RolesConfig, team: &Team) -> Result<ValidTeam, Vec<Te
         issues.push(TeamIssue { role: "builder".into(), code: TeamIssueCode::BuilderRequired,
             detail: "build mode requires a builder entry".into() });
     }
+    if mode == RunMode::Debate {
+        issues.push(TeamIssue { role: "mode".into(), code: TeamIssueCode::InvalidMode,
+            detail: "debate is not a team mode; start one with `acp debate start`".into() });
+    }
     if (mode == RunMode::Plan && !team.roles.is_empty())
         || (mode == RunMode::Audit && (has_builder || team.roles.is_empty())) {
         issues.push(TeamIssue { role: "mode".into(), code: TeamIssueCode::InvalidMode,
@@ -386,6 +390,22 @@ pub fn validate_team(cfg: &RolesConfig, team: &Team) -> Result<ValidTeam, Vec<Te
     } else {
         Err(issues)
     }
+}
+
+/// Checks a debate's opponent against the closed catalog and the debater role's model list. A
+/// debate's opponent is a per-run choice, so it never comes from or changes `team.json`.
+///
+/// # Errors
+/// Every rule the assignment breaks, or an unknown-role issue when the catalog has no debater.
+pub(crate) fn check_debater(cfg: &RolesConfig, assignment: &Assignment) -> Result<(), Vec<TeamIssue>> {
+    let key = role_key(RoleName::Debater);
+    let Some(spec) = cfg.roles.get(&RoleName::Debater) else {
+        return Err(vec![TeamIssue { role: key.into(), code: TeamIssueCode::UnknownRole,
+            detail: "this daemon's catalog has no debater role".into() }]);
+    };
+    let mut issues = Vec::new();
+    check_assignment(cfg, key, assignment, Some(spec), &mut issues);
+    if issues.is_empty() { Ok(()) } else { Err(issues) }
 }
 
 /// Appends an issue for each rule `assignment` breaks. Only legacy informational lead choices
@@ -551,7 +571,7 @@ pub fn capture_execution(cfg: &RolesConfig, team: Option<&ValidTeam>) -> RunExec
         }
     }
     RunExecution { lead_approval_run_id: None, lead_owner_run_id: None, terminal_lead_requested: false,
-        authorized_audit_selection: None, audit_selection: None, version: 1, mode: team.map_or(RunMode::Build, ValidTeam::mode), assignments,
+        authorized_audit_selection: None, audit_selection: None, version: 1, mode: team.map_or(RunMode::Build, ValidTeam::mode), assignments, debate: None,
         steps: team.map(|t| RunSteps { security: t.step_enabled(RoleName::Security), verify: t.step_enabled(RoleName::Verifier),
             review: t.step_enabled(RoleName::Reviewer) }).unwrap_or_default() }
 }
@@ -646,7 +666,9 @@ pub fn roles_list(cfg: &RolesConfig, available: &BTreeMap<ProviderName, bool>) -
     let mut roles: Vec<RolesListRole> = cfg
         .roles
         .iter()
-        .filter(|(role, _)| **role != RoleName::Lead)
+        // The debater is started only by `debate.start`, never through team setup, so the setup
+        // catalog (and every client parsing it) stays unchanged.
+        .filter(|(role, _)| !matches!(**role, RoleName::Lead | RoleName::Debater))
         .map(|(role, spec)| RolesListRole {
             name: role_key(*role).to_owned(),
             provider: spec.provider,
@@ -873,6 +895,7 @@ pub(super) fn role_key(role: RoleName) -> &'static str {
         RoleName::Reviewer => "reviewer",
         RoleName::Verifier => "verifier",
         RoleName::Security => "security",
+        RoleName::Debater => "debater",
     }
 }
 

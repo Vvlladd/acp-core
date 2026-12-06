@@ -786,6 +786,8 @@ impl Connection {
             // B3: socket plan entry — same task bounds as `delegate`, applied per work item.
             "plan.start" => self.plan_start(parse_params(params)?).await,
             "audit.start" => self.audit_start(parse_params(params)?).await,
+            "debate.start" => self.debate_start(parse_params(params)?).await,
+            "debate.end" => self.debate_end(parse_params(params)?).await,
             "send_message" => self.send_message(parse_params(params)?).await,
             "await_result" => self.await_result(parse_params(params)?).await,
             "get_status" => self.get_status(parse_params(params)?).await,
@@ -948,6 +950,24 @@ impl Connection {
         let out = self
             .core
             .start_audit(params.task, params.selection, params.caller_run_id)
+            .await
+            .map_err(RpcError::from_core)?;
+        to_value(&out)
+    }
+
+    async fn debate_start(&self, params: crate::core::DebateRequest) -> Result<Value, RpcError> {
+        let out = self
+            .core
+            .start_debate(params)
+            .await
+            .map_err(RpcError::from_core)?;
+        to_value(&out)
+    }
+
+    async fn debate_end(&self, params: DebateEndParams) -> Result<Value, RpcError> {
+        let out = self
+            .core
+            .end_debate(params.run_id)
             .await
             .map_err(RpcError::from_core)?;
         to_value(&out)
@@ -1476,6 +1496,12 @@ struct SendMessageParams {
     caller_run_id: Option<RunId>,
     agent_id: AgentId,
     message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DebateEndParams {
+    run_id: RunId,
 }
 
 #[derive(Deserialize)]

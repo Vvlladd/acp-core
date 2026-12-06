@@ -195,6 +195,36 @@ fn main() {
         process::exit(0);
     }
 
+    // A debater runs outside a checkout, so its argv alone carries `--skip-git-repo-check`. It is
+    // steered by `ACP_FAKE_DEBATE_SCENARIO` (`debate_turn` or `debate_converge`) and never writes.
+    if argv.iter().any(|arg| arg == "--skip-git-repo-check") {
+        let parsed = parse_argv(&argv);
+        if parsed.resume && parsed.thread_id.is_none() {
+            die("missing <threadId> after `exec resume`", 2);
+        }
+        if parsed.prompt.is_none() {
+            die("missing trailing <PROMPT>", 2);
+        }
+        let scenario =
+            env::var("ACP_FAKE_DEBATE_SCENARIO").unwrap_or_else(|_| "debate_turn".to_string());
+        let turn_no = next_invocation("codex_debater");
+        let turn = serde_json::json!({
+            "position": format!("Turn {turn_no}: the other approach is safer."),
+            "argument": "It keeps one direction of traffic and reconnects without extra state.",
+            "concessions": [],
+            "converged": scenario == "debate_converge",
+        });
+        let lines = vec![
+            serde_json::json!({"type":"thread.started","thread_id":"01a02001-0001-7001-8001-0000000000dd"}).to_string(),
+            serde_json::json!({"type":"turn.started"}).to_string(),
+            serde_json::json!({"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":turn.to_string()}}).to_string(),
+            serde_json::json!({"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":120,"reasoning_output_tokens":0}}).to_string(),
+        ];
+        stream(&lines, 0, None);
+        write_last_message(parsed.last_message_file.as_deref(), &lines);
+        process::exit(0);
+    }
+
     // Checked before argv parsing and before the counter is bumped, so the tripwire is the only
     // thing this call can report — and `--version` (handled above) still works for preflight.
     if is_builder_only(&scenario) {

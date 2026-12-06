@@ -3451,6 +3451,7 @@ fn schema_key(name: SchemaName) -> &'static str {
         SchemaName::ReviewVerdict => "review-verdict",
         SchemaName::VerifyReport => "verify-report",
         SchemaName::FreeText => "free-text",
+        SchemaName::DebateTurn => "debate-turn",
     }
 }
 

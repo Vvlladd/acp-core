@@ -240,6 +240,35 @@ fn main() {
         process::exit(0);
     }
 
+    // A debater is selected by argv (`--agent debater`) and steered by
+    // `ACP_FAKE_DEBATE_SCENARIO`: `debate_turn` (default), `debate_converge`, `debate_invalid`
+    // (a schema-invalid turn) or `debate_crash` (dies before any output). It never writes a file.
+    if argv.windows(2).any(|w| w[0] == "--agent" && w[1] == "debater") {
+        let scenario =
+            env::var("ACP_FAKE_DEBATE_SCENARIO").unwrap_or_else(|_| "debate_turn".to_string());
+        let turn_no = next_invocation("debater");
+        if scenario == "debate_crash" {
+            process::exit(1);
+        }
+        let turn = if scenario == "debate_invalid" {
+            serde_json::json!({"position":"","argument":"too short a position","concessions":[],"converged":false})
+        } else {
+            serde_json::json!({
+                "position": format!("Turn {turn_no}: the other approach is safer."),
+                "argument": "It keeps one direction of traffic and reconnects without extra state.",
+                "concessions": if turn_no > 1 { vec!["Latency is comparable."] } else { Vec::new() },
+                "converged": scenario == "debate_converge",
+            })
+        };
+        let session = "dddddddd-1111-4111-8111-dddddddddddd";
+        let init = serde_json::json!({"type":"system","subtype":"init","session_id":session}).to_string();
+        let result = serde_json::json!({"type":"result","subtype":"success","is_error":false,
+            "session_id":session,"num_turns":1,"total_cost_usd":0.01,"duration_ms":1,
+            "result":turn.to_string(),"structured_output":turn}).to_string();
+        stream(&[&init, &result], delay_ms, None);
+        process::exit(0);
+    }
+
     // B1: a verifier invocation is selected by the argv the adapter built (`--agent verifier`),
     // not by `ACP_FAKE_SCENARIO` — the scenario keeps steering the *builder* (and its own
     // invocation counter, which a verifier call must not consume, or `fail_then_pass`-style

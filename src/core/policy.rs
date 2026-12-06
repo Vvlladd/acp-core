@@ -86,6 +86,8 @@ pub enum PolicyCode {
     /// run against the defaults (Rev 26): a team file the human wrote is not silently ignored.
     RecoveryUnavailable,
     TeamInvalid,
+    /// A debate already used every round it was created with. End it, or start a new debate.
+    DebateRoundLimit,
 }
 
 impl PolicyCode {
@@ -124,6 +126,7 @@ impl PolicyCode {
             PolicyCode::ModelProviderMismatch => "model_provider_mismatch",
             PolicyCode::RecoveryUnavailable => "recovery_unavailable",
             PolicyCode::TeamInvalid => "team_invalid",
+            PolicyCode::DebateRoundLimit => "debate_round_limit",
         }
     }
 }
@@ -774,6 +777,7 @@ fn role_str(role: RoleName) -> &'static str {
         RoleName::Reviewer => "reviewer",
         RoleName::Verifier => "verifier",
         RoleName::Security => "security",
+        RoleName::Debater => "debater",
     }
 }
 

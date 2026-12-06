@@ -98,13 +98,14 @@
       "type": "string"
     },
     "RoleName": {
-      "description": "The roles the control plane knows. `Lead` is the caller (or, since A5, a spawned\nconversational session); `Builder`/`Reviewer`/`Verifier`/`Security` are workers. `Verifier` (B1) is only\never started by the control plane itself, between a builder's success and the review — it is\ndeliberately absent from `DelegatableRole` on both doors, as is the optional Security check.",
+      "description": "The roles the control plane knows. `Lead` is the caller (or, since A5, a spawned\nconversational session); `Builder`/`Reviewer`/`Verifier`/`Security` are workers. `Verifier` (B1) is only\never started by the control plane itself, between a builder's success and the review — it is\ndeliberately absent from `DelegatableRole` on both doors, as is the optional Security check.\n`Debater` is a read-only worker started only by `debate.start`, never by delegation.",
       "enum": [
         "lead",
         "builder",
         "reviewer",
         "verifier",
-        "security"
+        "security",
+        "debater"
       ],
       "type": "string"
     },
@@ -114,7 +115,8 @@
         "build-result",
         "review-verdict",
         "verify-report",
-        "free-text"
+        "free-text",
+        "debate-turn"
       ],
       "type": "string"
     },

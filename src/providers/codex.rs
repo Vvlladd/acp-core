@@ -119,6 +119,11 @@ impl CodexAdapter {
             "-m".to_string(),
             req.model.to_string(),
         ];
+        // A debater works in an empty private directory under the state dir, not a checkout, so
+        // it opts out of codex's repository check. Every other worker runs in a git worktree.
+        if req.role.role == crate::core::types::RoleName::Debater {
+            argv.push("--skip-git-repo-check".to_string());
+        }
         if sandbox {
             argv.push("-s".to_string());
             argv.push(mode.to_string());

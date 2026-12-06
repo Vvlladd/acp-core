@@ -387,7 +387,7 @@ impl Core {
         if execution
             .lead_owner_run_id
             .is_some_and(|owner| owner != run)
-            || execution.mode == RunMode::Audit
+            || matches!(execution.mode, RunMode::Audit | RunMode::Debate)
             || matches!(
                 task.status,
                 RunStatus::Cancelled

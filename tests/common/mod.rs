@@ -513,6 +513,7 @@ pub fn checked_in_schema(name: SchemaName) -> Value {
         SchemaName::BuildResult => "build-result.json",
         SchemaName::ReviewVerdict => "review-verdict.json",
         SchemaName::VerifyReport => "verify-report.json",
+        SchemaName::DebateTurn => "debate-turn.json",
         // A lead's free text is validated against nothing: there is no document to check in.
         SchemaName::FreeText => return Value::Null,
     };

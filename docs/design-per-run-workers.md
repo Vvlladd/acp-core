@@ -1,8 +1,8 @@
-# Design proposal: per-run worker choice and a one-call run result
+# Design: per-run worker choice and a one-call run result
 
-Status: proposed, awaiting the owner's review. The implementation sits on the unmerged
-`claude/per-run-workers` branch. Nothing here is integrated until a person approves it, and every
-name below can still change in that review.
+Status: merged into `main` on 10 December 2026 with the owner's approval and not yet part of a
+packaged release. The [open questions](#open-questions-for-the-owner) are still undecided, so the
+names they touch can change before a release.
 
 ## Goal
 

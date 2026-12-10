@@ -126,7 +126,7 @@ sequenceDiagram
 
 ### Choose one run's worker and read its result
 
-Proposed on an unreleased branch and awaiting the owner's review:
+On `main` since 10 December 2026 and not yet in a packaged release:
 [design](docs/design-per-run-workers.md).
 
 `acp delegate --role builder --provider <provider> --model <id> [--effort <level>]` starts one

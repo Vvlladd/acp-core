@@ -1285,3 +1285,133 @@ fn an_expired_await_result_answers_running_without_blocking_a_concurrent_get_sta
         actor.stop().await;
     });
 }
+
+// ---------------------------------------------------------------------------
+// A per-run worker choice (docs/design-per-run-workers.md)
+// ---------------------------------------------------------------------------
+
+/// `delegate` advertises the optional `assignment` as the closed provider, model and effort
+/// object a saved team uses. No bare `model` string became reachable with it.
+#[test]
+fn the_delegate_schema_advertises_the_optional_per_run_assignment() {
+    common::with_shared_env(|| async {
+        let (core, _spy) = spy_core();
+        let mut peer = Peer::connect(core).await;
+        let tools = peer.tools().await;
+        let schema = tool(&tools, "delegate")["inputSchema"].clone();
+
+        assert_eq!(
+            schema["properties"]["assignment"]["$ref"],
+            json!("#/$defs/Assignment"),
+            "{schema}"
+        );
+        assert!(
+            !schema["required"]
+                .as_array()
+                .expect("required")
+                .contains(&json!("assignment")),
+            "the choice is optional: a call without it is the call it always was"
+        );
+        let assignment = &schema["$defs"]["Assignment"];
+        assert_eq!(assignment["additionalProperties"], json!(false));
+        assert_eq!(assignment["required"], json!(["provider", "model"]));
+        assert_eq!(
+            schema["$defs"]["ProviderName"]["enum"],
+            json!(["claude", "codex"]),
+            "the provider is a closed enum, never a free string"
+        );
+        assert!(schema["properties"].get("model").is_none());
+        assert!(tool(&tools, "delegate")["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("assignment")));
+        peer.close().await;
+    });
+}
+
+/// The MCP door has the socket's rules, because `core` holds them: a malformed choice dies while
+/// parsing, a choice outside the catalog is a `team_invalid` refusal that names the issue, and an
+/// accepted one starts the chosen worker and is recorded on the run.
+#[test]
+fn a_per_run_assignment_over_mcp_is_judged_by_core_and_starts_the_chosen_worker() {
+    common::with_shared_env(|| async {
+        let world = LoopWorld::new("hang", &[]);
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let mut peer = Peer::connect(actor.handle.clone()).await;
+        let with = |id: &str, assignment: Value| {
+            let mut args = delegate_args();
+            args["task"] = json!(loop_task(id));
+            args["assignment"] = assignment;
+            args
+        };
+
+        let answer = peer
+            .call(
+                "delegate",
+                with("mcp-bad-provider", json!({ "provider": "gemini", "model": "pro" })),
+            )
+            .await;
+        assert!(
+            parse_error(&answer).contains("unknown variant `gemini`"),
+            "{answer}"
+        );
+        let answer = peer.call("delegate", with("mcp-null", Value::Null)).await;
+        parse_error(&answer);
+
+        let answer = peer
+            .call(
+                "delegate",
+                with("mcp-bad-model", json!({ "provider": "codex", "model": "sonnet" })),
+            )
+            .await;
+        assert_eq!(code(&answer), "team_invalid", "{answer}");
+        let reason = refusal(&answer)["reason"].as_str().expect("a reason");
+        assert!(
+            reason.contains("builder model_not_in_provider"),
+            "the refusal names the role and the rule: {reason}"
+        );
+        let status = actor
+            .handle
+            .status(StatusQuery::default())
+            .await
+            .expect("status");
+        assert!(status.runs.is_empty(), "a refused choice records no run");
+
+        let chosen = json!({ "provider": "codex", "model": "gpt-6-astra", "effort": "high" });
+        let answer = peer
+            .call("delegate", with("mcp-chosen", chosen.clone()))
+            .await;
+        let out = success(&answer).clone();
+        let agent: AgentId = out["agentId"].as_str().expect("agentId").parse().unwrap();
+        wait_for_status(
+            &actor.handle,
+            StatusQuery {
+                agent_id: Some(agent),
+                ..StatusQuery::default()
+            },
+            "the chosen worker is running",
+            |status| !status.attempts.is_empty(),
+        )
+        .await;
+        let answer = peer
+            .call("get_status", json!({ "runId": out["runId"] }))
+            .await;
+        let status = success(&answer).clone();
+        assert_eq!(status["agents"][0]["provider"], json!("codex"), "{status}");
+        assert_eq!(status["agents"][0]["model"], json!("gpt-6-astra"));
+        let execution = &status["runs"][0]["execution"];
+        assert_eq!(execution["assignments"]["builder"], chosen);
+        assert_eq!(
+            execution["assignmentOverride"],
+            json!({ "role": "builder",
+                    "replaced": { "provider": "claude", "model": "sonnet" } })
+        );
+        assert!(
+            !world.state_dir().join("team.json").exists(),
+            "a per-run choice saves no team"
+        );
+
+        quiesce(&actor.handle).await;
+        peer.close().await;
+        actor.stop().await;
+    });
+}

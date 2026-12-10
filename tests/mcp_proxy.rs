@@ -927,3 +927,55 @@ fn daemon_spawned_lead_reads_status_but_cannot_approve_through_its_proxy() {
         exercise.expect("lead proxy assertions");
     });
 }
+
+/// A per-run worker choice crosses the proxy unchanged (`docs/design-per-run-workers.md`): the
+/// daemon behind the socket judges it, refuses one outside its catalog with the structured code,
+/// and records an accepted one on the run it starts.
+#[test]
+fn a_per_run_assignment_crosses_the_proxy_and_the_daemon_judges_it() {
+    common::with_shared_env(|| async {
+        let world = world("hang");
+        let roles = embedded_roles();
+        let actor = start_actor(&world, Arc::clone(&roles), ActorOpts::default());
+        let socket = SocketDoor::start(&world, actor.handle.clone(), Arc::clone(&roles)).await;
+        let mut proxy = ProxyPeer::start(world.state_dir(), world.repo_root(), None).await;
+        assert!(proxy.initialize().await["result"].is_object());
+        proxy.initialized().await;
+
+        let mut refused = delegate_args();
+        refused["assignment"] = json!({ "provider": "codex", "model": "sonnet" });
+        let answer = proxy.call("delegate", refused).await;
+        assert_eq!(refusal(&answer)["code"], json!("team_invalid"), "{answer}");
+
+        let chosen = json!({ "provider": "codex", "model": "gpt-6-astra" });
+        let mut args = delegate_args();
+        args["assignment"] = chosen.clone();
+        let delegated = proxy.call("delegate", args).await;
+        assert_eq!(delegated["result"]["isError"], json!(false), "{delegated}");
+        let agent = delegated["result"]["structuredContent"]["agentId"]
+            .as_str()
+            .expect("agent id");
+
+        let status = wait_for_status(
+            &actor.handle,
+            StatusQuery {
+                run_id: None,
+                agent_id: Some(agent.parse().expect("agent uuid")),
+                last_events: DEFAULT_LAST_EVENTS,
+            },
+            "the chosen worker to enter the projection",
+            |status| status.agents.len() == 1,
+        )
+        .await;
+        assert_eq!(status.agents[0].model, "gpt-6-astra");
+        let execution = serde_json::to_value(status.runs[0].execution.as_ref().expect("execution"))
+            .expect("JSON");
+        assert_eq!(execution["assignments"]["builder"], chosen);
+        assert_eq!(execution["assignmentOverride"]["role"], json!("builder"));
+
+        quiesce(&actor.handle).await;
+        proxy.close().await;
+        socket.stop().await;
+        actor.stop().await;
+    });
+}

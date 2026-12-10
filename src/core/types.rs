@@ -685,6 +685,19 @@ pub struct RunExecution {
     /// Present only on `mode: debate` runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debate: Option<DebateSettings>,
+    /// Present only when the delegation that created the run chose its own worker. `assignments`
+    /// already holds that choice; this names the role and what it replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_override: Option<AssignmentOverride>,
+}
+
+/// The audit mark of a per-run worker choice: which role was chosen for this run only, and the
+/// saved-team or default assignment the choice replaced. `team.json` is never changed by it.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AssignmentOverride {
+    pub role: RoleName,
+    pub replaced: crate::core::team::Assignment,
 }
 
 /// A run: one task, its base commit, its agents, gates and lineages.

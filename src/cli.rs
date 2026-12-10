@@ -273,6 +273,21 @@ pub enum Cmd {
         /// New local file for the private terminal claim. The claim is never printed.
         #[arg(long, requires = "request_lead_approval", value_name = "NEW_PATH")]
         claim_file: Option<PathBuf>,
+        /// Start this new run on another provider and model (socket `assignment`).
+        #[command(flatten)]
+        choice: Box<WorkerChoice>,
+        /// After submitting, wait up to this many seconds (0..=3600) for the run to settle and
+        /// print its `acp result` object instead of the delegate reply.
+        #[arg(long, value_name = "SECONDS")]
+        wait_sec: Option<u64>,
+    },
+    /// Print one JSON summary of a run: status, attempts, result preview, the branch to review
+    /// and pending gates (socket `run.result`). It reads only; gates stay for a person.
+    Result {
+        run_id: String,
+        /// Wait up to this many seconds (0..=3600) for the run to settle. Default: answer now.
+        #[arg(long, value_name = "SECONDS")]
+        wait_sec: Option<u64>,
     },
     /// Import or inspect immutable host-supplied offline evidence.
     #[command(subcommand)]
@@ -438,7 +453,36 @@ pub enum TeamCmd {
         /// Route native verification to the host when worker capabilities cannot be proven.
         #[arg(long)]
         native: bool,
+        /// Check one run's builder as `acp delegate --provider … --model …` would start it.
+        #[command(flatten)]
+        choice: Box<WorkerChoice>,
     },
+}
+
+/// One run's worker, chosen on the command line. The strings travel as typed: the daemon's
+/// catalog is the one authority on providers, models and efforts, and the saved team is only read.
+#[derive(clap::Args, Debug)]
+pub struct WorkerChoice {
+    /// A provider for this run only, instead of the saved team's or the role's default.
+    #[arg(long, requires = "model")]
+    provider: Option<String>,
+    /// The model for `--provider`, from `acp team roles`.
+    #[arg(long, requires = "provider")]
+    model: Option<String>,
+    /// Reasoning effort for that model, where the catalog allows one.
+    #[arg(long, requires = "provider")]
+    effort: Option<String>,
+}
+
+impl WorkerChoice {
+    /// The socket's `assignment` object, or `None` when no provider was named.
+    fn assignment(&self) -> Option<Value> {
+        let mut choice = json!({ "provider": self.provider.as_ref()?, "model": self.model.as_ref()? });
+        if let Some(effort) = &self.effort {
+            choice["effort"] = json!(effort);
+        }
+        Some(choice)
+    }
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -577,6 +621,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
             evidence,
             request_lead_approval,
             claim_file,
+            choice,
+            wait_sec,
         } => {
             let mut params = delegate_params(
                 role,
@@ -591,7 +637,16 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
                 evidence,
             );
             if request_lead_approval { params["terminalLeadRequested"] = json!(true); }
-            submit_with_terminal_claim(repo, "delegate", params, claim_file.as_deref()).await
+            let assignment = choice.assignment();
+            if assignment.is_none() && wait_sec.is_none() {
+                return submit_with_terminal_claim(repo, "delegate", params, claim_file.as_deref()).await;
+            }
+            delegate_chosen(repo, params, assignment, wait_sec, claim_file.as_deref()).await
+        }
+        Cmd::Result { run_id, wait_sec } => {
+            let out = run_result(repo, &run_id, wait_sec.unwrap_or(0)).await?;
+            print_json(&out)?;
+            Ok(EXIT_OK)
         }
         Cmd::Evidence(EvidenceCmd::Import { manifest }) => {
             // Make the path unambiguous to the daemon without following any component: the
@@ -742,6 +797,106 @@ async fn call_debate(repo: Option<&Path>, method: &str, params: Value) -> anyhow
 
 async fn submit_with_terminal_claim(repo: Option<&Path>, method: &str, params: Value, claim_path: Option<&Path>) -> anyhow::Result<i32> {
     let Some(path) = claim_path else { return call_socket(repo, method, params).await; };
+    let result = submit_claimed(repo, method, params, path).await?;
+    print_json(&result)?;
+    Ok(EXIT_OK)
+}
+
+/// The largest `--wait-sec` the CLI accepts. One socket call waits at most
+/// [`RESULT_CALL_SEC`]; a longer wait is that bounded call, repeated.
+const MAX_RESULT_WAIT_SEC: u64 = 3600;
+const RESULT_CALL_SEC: u64 = 300;
+
+/// `acp delegate` with a per-run worker choice, a wait, or both. Without either flag the caller
+/// takes the unchanged path, so this never runs for a plain `acp delegate`.
+async fn delegate_chosen(
+    repo: Option<&Path>,
+    mut params: Value,
+    assignment: Option<Value>,
+    wait_sec: Option<u64>,
+    claim_path: Option<&Path>,
+) -> anyhow::Result<i32> {
+    if wait_sec.is_some_and(|seconds| seconds > MAX_RESULT_WAIT_SEC) {
+        bail!("--wait-sec must be 0..={MAX_RESULT_WAIT_SEC}");
+    }
+    let chosen = assignment.is_some();
+    if let Some(assignment) = assignment {
+        params["assignment"] = assignment;
+    }
+    let submitted = match claim_path {
+        Some(path) => submit_claimed(repo, "delegate", params, path).await,
+        None => {
+            let places = Places::locate(repo).await?;
+            let mut client = Client::connect(&places.state_dir.join(SOCKET_FILE)).await?;
+            client.call("delegate", params).await
+        }
+    };
+    let delegated = match submitted {
+        Ok(delegated) => delegated,
+        // An older daemon's closed parameter object names the field it does not know. Nothing
+        // started, and nothing ran on the default model by accident.
+        Err(err) if chosen && format!("{err:#}").contains("unknown field `assignment`") => bail!(
+            "the running daemon does not support a per-run worker choice. Update it once its \
+             current work finishes; do not stop a daemon other clients are using"
+        ),
+        Err(err) => return Err(err),
+    };
+    let Some(seconds) = wait_sec else {
+        print_json(&delegated)?;
+        return Ok(EXIT_OK);
+    };
+    let run_id = delegated["runId"]
+        .as_str()
+        .context("the delegate reply carried no runId")?;
+    match run_result(repo, run_id, seconds).await {
+        Ok(out) => print_json(&out)?,
+        Err(err) => {
+            // The run started; only the summary is missing. Say so with the ids that find it.
+            print_json(&delegated)?;
+            return Err(err.context("the task started, but its result could not be read"));
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// `acp result`: one `run.result` call, or bounded calls repeated until the run settles or
+/// `wait_sec` runs out. Running out is an answer (`timedOut: true`), not an error.
+async fn run_result(repo: Option<&Path>, run_id: &str, wait_sec: u64) -> anyhow::Result<Value> {
+    if wait_sec > MAX_RESULT_WAIT_SEC {
+        bail!("--wait-sec must be 0..={MAX_RESULT_WAIT_SEC}");
+    }
+    let places = Places::locate(repo).await?;
+    let mut client = Client::connect(&places.state_dir.join(SOCKET_FILE)).await?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(wait_sec);
+    loop {
+        // Rounded up: the daemon waits in whole seconds, and a wait must not end a second early.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+        let params = json!({ "runId": run_id, "waitSec": left.min(RESULT_CALL_SEC) });
+        let mut out = match client.call_structured("run.result", params).await {
+            Ok(out) => out,
+            Err(ClientCallError::Rpc { message, .. }) if message.starts_with("unknown method") => bail!(
+                "the running daemon does not support acp result. Update it once its current work \
+                 finishes; do not stop a daemon other clients are using"
+            ),
+            Err(ClientCallError::Rpc { method, message, data }) => {
+                match data.as_ref().and_then(|data| data["code"].as_str()) {
+                    Some(code) => bail!("{method} rejected ({code}): {message}"),
+                    None => bail!("{method} rejected: {message}"),
+                }
+            }
+            Err(ClientCallError::Transport(err)) => return Err(err),
+        };
+        let settled = out["settled"] == json!(true);
+        if settled || std::time::Instant::now() >= deadline {
+            out["timedOut"] = json!(wait_sec > 0 && !settled);
+            return Ok(out);
+        }
+    }
+}
+
+/// Submit a new task and store its private terminal claim, returning the reply without the claim.
+async fn submit_claimed(repo: Option<&Path>, method: &str, params: Value, path: &Path) -> anyhow::Result<Value> {
     let places = Places::locate(repo).await?;
     let mut client = Client::connect(&places.state_dir.join(SOCKET_FILE)).await?;
     let catalog = client.call("roles.list", json!({})).await?;
@@ -760,8 +915,7 @@ async fn submit_with_terminal_claim(repo: Option<&Path>, method: &str, params: V
     } else {
         bail!("task {} started without a terminal claim. Check acp status before submitting again", result["runId"]);
     }
-    print_json(&result)?;
-    Ok(EXIT_OK)
+    Ok(result)
 }
 
 /// Interactive human setup only. Host skills keep their existing conversation as lead and use
@@ -2362,7 +2516,7 @@ async fn manage_team(repo: Option<&Path>, cmd: TeamCmd) -> anyhow::Result<i32> {
             ("team.set", json!({ "team": team }))
         }
         TeamCmd::Roles => ("roles.list", json!({})),
-        TeamCmd::Preflight { file, native } => {
+        TeamCmd::Preflight { file, native, choice } => {
             let mut request = match file {
                 Some(file) => serde_json::from_slice::<Value>(&read_external_json(file)?)
                     .context("parsing the preflight request")?,
@@ -2376,6 +2530,11 @@ async fn manage_team(repo: Option<&Path>, cmd: TeamCmd) -> anyhow::Result<i32> {
             }
             if *native || host_probe.is_some() {
                 fields.insert("native".into(), json!(true));
+            }
+            if let Some(builder) = choice.assignment() {
+                if fields.insert("builder".into(), builder).is_some() {
+                    bail!("the preflight file already names a builder; use the file or the flags, not both");
+                }
             }
             ("team.preflight", request)
         }

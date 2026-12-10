@@ -155,6 +155,7 @@ impl Core {
             mode: RunMode::Debate,
             assignments,
             debate: Some(DebateSettings { rounds }),
+            assignment_override: None,
         };
         self.check_provider_admission(&execution)?;
 

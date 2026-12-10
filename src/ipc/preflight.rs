@@ -1,6 +1,6 @@
 //! Host setup diagnostics. Filesystem and executable inspection run outside the actor.
 use super::{find_on_path, provider_program, team, to_value, Connection, RpcError};
-use crate::core::{preflight::AccountObservation, types::RunMode};
+use crate::core::{preflight::AccountObservation, types::{RoleName, RunMode}};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -15,7 +15,12 @@ pub(super) struct Request {
     host_checks: BTreeMap<Capability, HostCheck>,
     #[serde(default)]
     accounts: Vec<AccountObservation>,
+    /// Retired from the documentation, still accepted: swaps the model inside the saved builder's
+    /// provider. `builder` is the form `delegate{assignment}` consumes.
     builder_model: Option<String>,
+    /// The per-run builder a following `delegate{assignment}` would name.
+    #[serde(default, deserialize_with = "team::present_choice")]
+    builder: Option<team::Assignment>,
     #[serde(default, deserialize_with = "team::present_choice")]
     reviewer: Option<team::Assignment>,
     verify: Option<bool>,
@@ -112,12 +117,33 @@ impl Connection {
             .map(|t| team::validate_team(cfg, t))
             .transpose()
             .map_err(RpcError::team_invalid)?;
-        let (mut execution, selection) = match request.reviewer {
-            Some(choice) => (
+        if request.builder.is_some()
+            && (request.builder_model.is_some() || request.reviewer.is_some())
+        {
+            return Err(RpcError::invalid_params(
+                "builder is one run's build choice; it cannot be combined with builderModel or an \
+                 audit reviewer"
+                    .into(),
+            ));
+        }
+        let (mut execution, selection) = match (request.reviewer, request.builder) {
+            (Some(choice), _) => (
                 team::capture_audit_reviewer(cfg, valid.as_ref(), choice),
                 "auditReviewer",
             ),
-            None => (
+            // The execution a `delegate{assignment}` would record, built by the same function.
+            (None, Some(choice)) => {
+                if valid.as_ref().is_some_and(|t| t.mode() != RunMode::Build) {
+                    return Err(RpcError::invalid_params(
+                        "a per-run builder requires build mode".into(),
+                    ));
+                }
+                (
+                    team::capture_assignment(cfg, valid.as_ref(), RoleName::Builder, choice),
+                    "builderAssignment",
+                )
+            }
+            (None, None) => (
                 team::capture_execution(cfg, valid.as_ref()),
                 if saved.is_some() {
                     "savedTeam"

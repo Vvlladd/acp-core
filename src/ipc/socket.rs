@@ -101,6 +101,7 @@ use crate::core::types::{
     Actor, AgentId, Event, GateId, GateKind, Origin, ProviderName, RoleName, RolesConfig, RunId,
     Task,
 };
+use crate::core::result::MAX_RESULT_WAIT_SEC;
 use crate::core::{
     CoreError, CoreHandle, GateRequest, RunBudgetRequest, SendResult, StatusQuery, DEFAULT_LAST_EVENTS,
     MAX_LAST_EVENTS,
@@ -791,6 +792,8 @@ impl Connection {
             "send_message" => self.send_message(parse_params(params)?).await,
             "await_result" => self.await_result(parse_params(params)?).await,
             "get_status" => self.get_status(parse_params(params)?).await,
+            // Read-only, and socket-only: the one-call summary of a run (`acp result`).
+            "run.result" => self.run_result(parse_params(params)?).await,
             "run.budget.get" => self.run_budget_get(parse_params(params)?).await,
             "run.budget.set" => self.run_budget_set(parse_params(params)?).await,
             "run.budget.remove" => self.run_budget_remove(parse_params(params)?).await,
@@ -980,12 +983,15 @@ impl Connection {
         to_value(&out)
     }
 
-    async fn delegate(&self, params: DelegateParams) -> Result<Value, RpcError> {
+    async fn delegate(&self, mut params: DelegateParams) -> Result<Value, RpcError> {
         let terminal_lead_requested = params.terminal_lead_requested;
+        // Parsed here, judged by the actor: the catalog, the role's list and the recorded run are
+        // the daemon's to check, in the same turn that admits the delegation.
+        let assignment = params.assignment.take();
         let request = params.into_request(&self.identity.repo_root, &self.identity.state_dir)?;
         let (out, claim) = self
             .core
-            .socket_delegate(request, self.peer_process(), terminal_lead_requested)
+            .socket_delegate_assigned(request, self.peer_process(), terminal_lead_requested, assignment)
             .await
             .map_err(RpcError::from_core)?;
         let mut response = to_value(&out)?;
@@ -1082,6 +1088,23 @@ impl Connection {
                 agent_id: params.agent_id,
                 last_events,
             })
+            .await
+            .map_err(RpcError::from_core)?;
+        to_value(&out)
+    }
+
+    /// `run.result` — one read of a run, or a bounded wait for it to settle. It decides nothing:
+    /// pending gates are listed with the command a person uses to resolve them.
+    async fn run_result(&self, params: RunResultParams) -> Result<Value, RpcError> {
+        let seconds = params.wait_sec.unwrap_or(0);
+        if seconds > MAX_RESULT_WAIT_SEC {
+            return Err(RpcError::invalid_params(format!(
+                "waitSec must be 0..={MAX_RESULT_WAIT_SEC}, got {seconds}"
+            )));
+        }
+        let out = self
+            .core
+            .run_result(params.run_id, Duration::from_secs(seconds))
             .await
             .map_err(RpcError::from_core)?;
         to_value(&out)
@@ -1401,6 +1424,20 @@ struct DelegateParams {
     evidence_bundle_id: Option<String>,
     #[serde(default)]
     terminal_lead_requested: bool,
+    /// A per-run worker choice for `role`, for a new run only. Optional and additive — protocol
+    /// version stays 1. Omitted means the saved team's or the default assignment; an explicit
+    /// `null` is refused so a malformed choice cannot silently run on another model.
+    #[serde(default, deserialize_with = "team::present_choice")]
+    assignment: Option<team::Assignment>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RunResultParams {
+    run_id: RunId,
+    /// 0..=300; default 0, which answers at once.
+    #[serde(default)]
+    wait_sec: Option<u64>,
 }
 
 #[derive(Deserialize)]

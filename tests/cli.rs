@@ -3649,3 +3649,259 @@ fn storage_reports_host_ownership_skips_links_and_preserves_shared_products() {
         Some(0)
     );
 }
+
+// ---------------------------------------------------------------------------
+// A per-run worker choice and `acp result` (docs/design-per-run-workers.md)
+// ---------------------------------------------------------------------------
+
+/// The task every test below delegates, as `acp delegate` flags. The description is last.
+const CHOSEN_TASK: [&str; 11] = [
+    "delegate",
+    "--role",
+    "builder",
+    "--title",
+    "Add src/adder.ts exporting add(a, b).",
+    "--file",
+    "src/adder.ts",
+    "--accept",
+    "add(1, 2) === 3",
+    "--task-id",
+    "chosen",
+];
+const CHOSEN_DESCRIPTION: &str = "Add src/adder.ts exporting add(a, b).";
+
+fn chosen_task(extra: &[&'static str]) -> Vec<&'static str> {
+    let mut args = CHOSEN_TASK.to_vec();
+    args.extend_from_slice(extra);
+    args.push(CHOSEN_DESCRIPTION);
+    args
+}
+
+/// `acp delegate --provider … --model … --wait-sec N` is one command from "start this on the
+/// other provider" to "here is its result, its branch and the gate that is waiting": the chosen
+/// worker runs, the run records the choice, no team is saved, and `acp result` reads the same
+/// answer again without deciding anything. `acp team preflight` checks the same choice first.
+#[test]
+fn delegate_flags_choose_the_worker_and_result_reports_the_run_in_one_call() {
+    common::with_shared_env(|| async { chosen_worker_pass() });
+}
+
+fn chosen_worker_pass() {
+    let state = short_dir();
+    let repo = repo_with_exclude();
+    install_fake_clis();
+    configure_fakes(repo.path(), "pass", &[]);
+    let mut _daemon = Daemon::start(state.path(), repo.path());
+    let call = |args: &[&str]| acp(state.path(), repo.path(), args);
+
+    // The same choice, checked before any work starts.
+    let checked = call(&[
+        "team", "preflight", "--provider", "codex", "--model", "gpt-6-astra", "--effort", "low",
+    ]);
+    checked.ok("preflight of a per-run builder");
+    let report: Value = serde_json::from_str(&checked.stdout).expect("preflight JSON");
+    assert_eq!(report["selection"], json!("builderAssignment"), "{report}");
+    let builder = report["workers"]
+        .as_array()
+        .expect("workers")
+        .iter()
+        .find(|worker| worker["role"] == json!("builder"))
+        .expect("the builder row");
+    assert_eq!(
+        builder["assignment"],
+        json!({ "provider": "codex", "model": "gpt-6-astra", "effort": "low" })
+    );
+    let refused = call(&[
+        "team", "preflight", "--provider", "codex", "--model", "sonnet",
+    ]);
+    assert_eq!(refused.code, Some(1), "{}", refused.stdout);
+    assert!(refused.stderr.contains("model_not_in_provider"), "{}", refused.stderr);
+    // One spelling per request: the retired `builderModel`, an audit reviewer or a second
+    // builder beside the per-run builder is refused rather than guessed at.
+    let input = state.path().join("preflight.json");
+    let path = input.to_str().expect("a UTF-8 path");
+    let choice = json!({ "provider": "codex", "model": "gpt-6-astra" });
+    for (request, named) in [
+        (json!({ "builder": choice, "builderModel": "gpt-6-sol" }), "builderModel"),
+        (json!({ "builder": choice, "reviewer": choice }), "audit reviewer"),
+        (json!({ "builder": null }), "null"),
+    ] {
+        fs::write(&input, request.to_string()).expect("write the request");
+        let conflict = call(&["team", "preflight", path]);
+        assert_eq!(conflict.code, Some(1), "{request}: {}", conflict.stdout);
+        assert!(conflict.stderr.contains(named), "{request}: {}", conflict.stderr);
+    }
+    fs::write(&input, json!({ "builder": choice }).to_string()).expect("write the request");
+    call(&["team", "preflight", path]).ok("a builder named in the request file");
+    let both = call(&[
+        "team", "preflight", path, "--provider", "codex", "--model", "gpt-6-astra",
+    ]);
+    assert_eq!(both.code, Some(1));
+    assert!(both.stderr.contains("not both"), "{}", both.stderr);
+    // The retired field still answers, exactly as before.
+    fs::write(&input, json!({ "builderModel": "haiku" }).to_string()).expect("write the request");
+    let legacy = call(&["team", "preflight", path]);
+    legacy.ok("builderModel is still accepted");
+    let legacy: Value = serde_json::from_str(&legacy.stdout).expect("preflight JSON");
+    assert_eq!(legacy["selection"], json!("defaults"), "{legacy}");
+
+    let waited = call(&chosen_task(&[
+        "--provider", "codex", "--model", "gpt-6-astra", "--effort", "low", "--wait-sec", "280",
+    ]));
+    waited.ok("acp delegate with a chosen worker and a wait");
+    let out: Value = serde_json::from_str(waited.stdout.trim()).expect("result JSON");
+    let run = out["runId"].as_str().expect("runId").to_string();
+    assert_eq!(out["settled"], json!(true), "{out}");
+    assert_eq!(out["timedOut"], json!(false), "{out}");
+    assert_eq!(out["status"], json!("awaiting_gate"), "{out}");
+    assert_eq!(out["task"]["id"], json!("chosen"));
+    assert_eq!(
+        out["assignmentOverride"],
+        json!({ "role": "builder", "replaced": { "provider": "claude", "model": "sonnet" } })
+    );
+    let builder = out["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .find(|agent| agent["role"] == json!("builder"))
+        .expect("a builder");
+    assert_eq!(builder["provider"], json!("codex"));
+    assert_eq!(builder["model"], json!("gpt-6-astra"));
+    assert_eq!(out["result"]["role"], json!("builder"));
+    assert_eq!(out["result"]["status"], json!("succeeded"));
+    assert!(
+        out["result"]["branch"]
+            .as_str()
+            .is_some_and(|branch| branch.starts_with("acp/")),
+        "{out}"
+    );
+    assert!(out["result"]["resultPath"]
+        .as_str()
+        .is_some_and(|path| Path::new(path).is_file()));
+    assert!(out["result"]["preview"]
+        .as_str()
+        .is_some_and(|preview| !preview.is_empty() && preview.len() <= 4096));
+    assert_eq!(out["gates"][0]["kind"], json!("integrate"));
+    assert_eq!(out["gates"][0]["status"], json!("pending"));
+    let gate = out["gates"][0]["gateId"].as_str().expect("gateId").to_string();
+    assert!(out["gates"][0]["humanAction"]
+        .as_str()
+        .is_some_and(|action| action.contains(&gate)));
+
+    // `acp result` reads the same run again, with and without a wait, and decides nothing.
+    for extra in [&[][..], &["--wait-sec", "5"][..]] {
+        let mut args = vec!["result", run.as_str()];
+        args.extend_from_slice(extra);
+        let again = call(&args);
+        again.ok("acp result");
+        let again: Value = serde_json::from_str(again.stdout.trim()).expect("result JSON");
+        assert_eq!(again["settled"], json!(true));
+        assert_eq!(again["timedOut"], json!(false));
+        assert_eq!(again["result"], out["result"]);
+        assert_eq!(again["gates"], out["gates"], "the gate is still pending");
+    }
+
+    // The run's record carries the choice; nothing was saved as a team.
+    let status = call(&["status", &run, "--json"]);
+    status.ok("acp status");
+    let status: Value = serde_json::from_str(status.stdout.trim()).expect("status JSON");
+    assert_eq!(
+        status["runs"][0]["execution"]["assignments"]["builder"],
+        json!({ "provider": "codex", "model": "gpt-6-astra", "effort": "low" })
+    );
+    assert_eq!(
+        status["runs"][0]["execution"]["assignmentOverride"],
+        out["assignmentOverride"]
+    );
+    assert!(!state.path().join("team.json").exists());
+    assert_eq!(call(&["team", "get"]).stdout.trim(), "no team");
+}
+
+/// The other half: what the daemon refuses, and a wait that runs out. The provider and model
+/// strings reach the daemon as typed, so it — not the CLI — is what says no. A hanging builder
+/// turns `--wait-sec` into `timedOut: true` with exit 0, because running out of time is an answer.
+#[test]
+fn the_daemon_refuses_a_bad_choice_and_a_wait_that_runs_out_says_so() {
+    common::with_shared_env(|| async { chosen_worker_refusals() });
+}
+
+fn chosen_worker_refusals() {
+    let state = short_dir();
+    let repo = repo_with_exclude();
+    install_fake_clis();
+    configure_fakes(repo.path(), "hang", &[]);
+    let mut _daemon = Daemon::start(state.path(), repo.path());
+    let call = |args: &[&str]| acp(state.path(), repo.path(), args);
+
+    // Half a choice never leaves the shell.
+    let half = call(&chosen_task(&["--provider", "codex"]));
+    assert_eq!(half.code, Some(2), "clap refuses --provider without --model");
+    let half = call(&chosen_task(&["--model", "gpt-6-astra"]));
+    assert_eq!(half.code, Some(2), "clap refuses --model without --provider");
+
+    // A provider the daemon does not know: refused by the daemon's closed enum.
+    let unknown = call(&chosen_task(&["--provider", "gemini", "--model", "pro"]));
+    assert_eq!(unknown.code, Some(1), "{}", unknown.stdout);
+    assert!(
+        unknown.stderr.contains("delegate rejected") && unknown.stderr.contains("gemini"),
+        "{}",
+        unknown.stderr
+    );
+    // A model the provider does not offer: refused by the daemon's catalog, with the code.
+    let model = call(&chosen_task(&["--provider", "claude", "--model", "gpt-6-astra"]));
+    assert_eq!(model.code, Some(1), "{}", model.stdout);
+    assert!(
+        model.stderr.contains("team_invalid") && model.stderr.contains("model_not_in_provider"),
+        "{}",
+        model.stderr
+    );
+    let effort = call(&chosen_task(&[
+        "--provider", "claude", "--model", "sonnet", "--effort", "high",
+    ]));
+    assert_eq!(effort.code, Some(1));
+    assert!(effort.stderr.contains("effort_unsupported"), "{}", effort.stderr);
+    let status = call(&["status", "--json"]);
+    let snapshot: Value = serde_json::from_str(status.stdout.trim()).expect("status JSON");
+    assert_eq!(snapshot["runs"], json!([]), "nothing started: {snapshot}");
+    assert_eq!(snapshot["agents"], json!([]), "nothing started: {snapshot}");
+
+    // An unknown run, a run id that is not one, and a wait past the ceiling.
+    let nobody = call(&["result", "aaaaaaaa-1111-4a11-8a11-aaaaaaaaaaaa"]);
+    assert_eq!(nobody.code, Some(1));
+    assert!(nobody.stderr.contains("unknown_run"), "{}", nobody.stderr);
+    assert_eq!(call(&["result", "not-a-run"]).code, Some(1));
+    let long = call(&["result", "aaaaaaaa-1111-4a11-8a11-aaaaaaaaaaaa", "--wait-sec", "3601"]);
+    assert_eq!(long.code, Some(1));
+    assert!(long.stderr.contains("--wait-sec must be 0..=3600"), "{}", long.stderr);
+
+    // A builder that never finishes: the wait runs out, and that is the answer.
+    let waited = call(&chosen_task(&["--wait-sec", "1"]));
+    waited.ok("a wait that runs out still exits 0");
+    let out: Value = serde_json::from_str(waited.stdout.trim()).expect("result JSON");
+    let run = out["runId"].as_str().expect("runId").to_string();
+    assert_eq!(out["settled"], json!(false), "{out}");
+    assert_eq!(out["timedOut"], json!(true), "{out}");
+    assert!(out.get("assignmentOverride").is_none(), "no choice was made");
+
+    // End the hanging worker so nothing outlives the test.
+    let mut agent = String::new();
+    wait_for("the builder's attempt is running", LIMIT, || {
+        let now = call(&["result", &run]);
+        let Ok(value) = serde_json::from_str::<Value>(now.stdout.trim()) else {
+            return false;
+        };
+        assert_eq!(value["timedOut"], json!(false), "a read without a wait never times out");
+        if value["agents"][0]["attempts"][0]["status"] != json!("running") {
+            return false;
+        }
+        agent = value["agents"][0]["agentId"].as_str().expect("agentId").to_string();
+        true
+    });
+    let cancelled = call(&["cancel", &agent]);
+    cancelled.ok("acp cancel");
+    let cancel_out: Value = serde_json::from_str(cancelled.stdout.trim()).expect("cancel JSON");
+    assert_eq!(cancel_out["status"], json!("cancelled"));
+    wait_for("the cancelled attempt is durable", LIMIT, || {
+        cancelled_attempts(state.path(), repo.path(), &run) == 1
+    });
+}

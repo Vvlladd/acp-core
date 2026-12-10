@@ -592,6 +592,7 @@ pub fn capture_execution(cfg: &RolesConfig, team: Option<&ValidTeam>) -> RunExec
         mode: team.map_or(RunMode::Build, ValidTeam::mode),
         assignments,
         debate: None,
+        assignment_override: None,
         steps: team
             .map(|t| RunSteps {
                 security: t.step_enabled(RoleName::Security),
@@ -616,6 +617,33 @@ pub(crate) fn capture_audit_reviewer(
     execution.steps.review = true;
     execution.assignments.insert("reviewer".into(), reviewer);
     execution
+}
+
+/// Shared by preflight and delegate admission: the saved team's (or the defaults') execution
+/// with one role's worker chosen for this run only. Steps, mode and every other assignment stay
+/// as captured, and the replaced choice is recorded beside the new one. The saved team is only
+/// read. Callers revalidate the result with `from_execution` before use.
+pub(crate) fn capture_assignment(
+    cfg: &RolesConfig,
+    team: Option<&ValidTeam>,
+    role: RoleName,
+    choice: Assignment,
+) -> RunExecution {
+    let mut execution = capture_execution(cfg, team);
+    let replaced = resolve_assignment(cfg, team, role);
+    execution.assignments.insert(role_key(role).into(), choice);
+    execution.assignment_override =
+        Some(crate::core::types::AssignmentOverride { role, replaced });
+    execution
+}
+
+/// One line per issue, for a refusal a person reads: role, code and the catalog's own detail.
+pub(crate) fn issue_lines(issues: &[TeamIssue]) -> String {
+    issues
+        .iter()
+        .map(|issue| format!("{} {}: {}", issue.role, issue.code, issue.detail))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Revalidate a persisted selection against the closed runtime catalog, without consulting the

@@ -740,12 +740,35 @@ impl Core {
     /// `TeamInvalid` for a `team.json` that exists and cannot be trusted (Rev 26) and `InvalidTask`
     /// for a fresh `reviewer` delegation, which only the control plane may start.
     pub fn delegate(&mut self, req: DelegateRequest) -> Result<DelegateOut, CoreError> {
-        self.delegate_from_socket(req, None, false).map(|(out, _)| out)
+        self.delegate_assigned(req, None)
     }
 
-    pub(super) fn delegate_from_socket(&mut self, mut req: DelegateRequest, peer: Option<&super::lead_authority::PeerProcess>, terminal_lead_requested: bool) -> Result<(DelegateOut, Option<uuid::Uuid>), CoreError> {
+    /// [`Core::delegate`] with the caller's per-run worker choice for the delegated role, as the
+    /// in-process MCP door passes it. `None` is exactly `delegate`.
+    ///
+    /// # Errors
+    /// Everything [`Core::delegate`] can raise, plus `TeamInvalid` for a choice the catalog or the
+    /// role does not allow and `UnknownModel` for a choice that differs from a recorded one.
+    pub fn delegate_assigned(
+        &mut self,
+        req: DelegateRequest,
+        assignment: Option<team::Assignment>,
+    ) -> Result<DelegateOut, CoreError> {
+        self.delegate_from_socket(req, None, false, assignment).map(|(out, _)| out)
+    }
+
+    pub(super) fn delegate_from_socket(&mut self, mut req: DelegateRequest, peer: Option<&super::lead_authority::PeerProcess>, terminal_lead_requested: bool, assignment: Option<team::Assignment>) -> Result<(DelegateOut, Option<uuid::Uuid>), CoreError> {
         let lead_owner = self.authenticated_spawned_lead(peer);
         if let Some(owner) = lead_owner { req.caller_run_id = Some(owner); }
+        if assignment.is_some() && req.caller_run_id.is_some() {
+            // The audit rule, for builders: a daemon-started lead works with the choices the
+            // person recorded for it and cannot pick a different worker for its own delegations.
+            return Err(PolicyError::new(
+                PolicyCode::DelegationNotAllowed,
+                "a spawned lead must use its recorded worker choices",
+            )
+            .into());
+        }
         if self.caller_without_builder(req.caller_run_id) {
             return Err(PolicyError::new(
                 PolicyCode::DelegationNotAllowed,
@@ -772,13 +795,13 @@ impl Core {
             )
             .into());
         }
-        self.delegate_with_execution(req, inherited, terminal)
+        self.delegate_with_execution(req, inherited, terminal, assignment)
     }
 
-    fn delegate_with_execution(&mut self, req: DelegateRequest, inherited: Option<RunExecution>, terminal: Option<super::lead_authority::ProcessIdentity>) -> Result<(DelegateOut, Option<uuid::Uuid>), CoreError> {
+    fn delegate_with_execution(&mut self, req: DelegateRequest, inherited: Option<RunExecution>, terminal: Option<super::lead_authority::ProcessIdentity>, choice: Option<team::Assignment>) -> Result<(DelegateOut, Option<uuid::Uuid>), CoreError> {
         let cfg = Arc::clone(&self.roles);
-        let captured = self.request_execution(&req).cloned().or(inherited);
-        let team = match captured.as_ref() {
+        let mut captured = self.request_execution(&req).cloned().or(inherited);
+        let mut team = match captured.as_ref() {
             Some(execution) => Some(team::from_execution(&cfg, execution).map_err(|issues| {
                 PolicyError::new(
                     PolicyCode::TeamInvalid,
@@ -794,6 +817,55 @@ impl Core {
             return Err(PolicyError::new(PolicyCode::DelegationNotAllowed,
                 "planning and audit cannot use build delegation or resume; audit checks use the snapshot dispatcher").into());
         }
+        let digest = format!("{}:{}", role_key(req.role), req.task.id);
+        // A per-run worker choice (`delegate{assignment}`). It replaces one role's assignment in
+        // the execution a new run is about to record, and nothing else: `team.json` is only read,
+        // and its name and lead label still describe the run. `saved` keeps them once `team`
+        // becomes the validated per-run selection.
+        let mut saved: Option<Option<ValidTeam>> = None;
+        if let Some(choice) = choice {
+            let recorded = captured
+                .as_ref()
+                .and_then(|e| e.assignments.get(role_key(req.role)));
+            let existing = captured.is_some()
+                || !matches!(req.session, SessionSpec::Fresh)
+                || req.run_id.is_some_and(|run| self.registry.run(&run).is_some());
+            if recorded != Some(&choice) {
+                if existing {
+                    let err = PolicyError::new(
+                        PolicyCode::UnknownModel,
+                        "a task keeps its recorded worker assignment; start a new run to choose \
+                         another provider or model",
+                    );
+                    return Err(self.reject("delegate", &digest, err));
+                }
+                let execution = team::capture_assignment(&cfg, team.as_ref(), req.role, choice);
+                let selected = match team::from_execution(&cfg, &execution) {
+                    Ok(selected) => selected,
+                    Err(issues) => {
+                        let err = PolicyError::new(
+                            PolicyCode::TeamInvalid,
+                            format!(
+                                "the per-run assignment is not allowed: {}",
+                                team::issue_lines(&issues)
+                            ),
+                        )
+                        .with_detail(serde_json::json!({ "issues": issues }));
+                        return Err(self.reject("delegate", &digest, err));
+                    }
+                };
+                saved = Some(team.replace(selected));
+                captured = Some(execution);
+            }
+        }
+        let labels = match &saved {
+            Some(saved) => saved.as_ref(),
+            None => team.as_ref(),
+        };
+        let (lead, team_name) = (
+            labels.and_then(lead_label),
+            labels.map(|t| t.name().to_string()),
+        );
         if let Some(assignment) = captured
             .as_ref()
             .and_then(|e| e.assignments.get(role_key(req.role)))
@@ -806,7 +878,6 @@ impl Core {
                 .into());
             }
         }
-        let digest = format!("{}:{}", role_key(req.role), req.task.id);
 
         // Evidence updates are an actor-atomic admission decision. Resolve a resume's real run
         // from the agent rather than trusting an optional runId, and include work that is still
@@ -955,8 +1026,8 @@ impl Core {
                 run_budget_usd: cfg.defaults.run_budget_usd,
                 task,
                 prompt,
-                lead: team.as_ref().and_then(lead_label),
-                team_name: team.as_ref().map(|t| t.name().to_string()),
+                lead,
+                team_name,
                 steps: Some(execution.steps),
                 timeout_sec: resolved.attempt_timeout_sec,
                 spawn_budget_usd: resolved.spawn_budget_usd,
@@ -4650,7 +4721,7 @@ impl Core {
             caller_run_id: None,
         };
         execution.steps = steps;
-        match self.delegate_with_execution(request, Some(execution), None) {
+        match self.delegate_with_execution(request, Some(execution), None, None) {
             Ok((out, _)) => {
                 self.plan_item(
                     container,

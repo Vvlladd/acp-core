@@ -427,6 +427,16 @@ pub struct DelegateArgs {
     /// characters of `[A-Za-z0-9._/-]`, and it must not begin with `-`.
     #[schemars(length(min = 1, max = 200), regex(pattern = r"^[A-Za-z0-9._/-]+$"))]
     pub base_ref: Option<String>,
+    /// A provider and model for this role, for this new run only. Omit it to use the saved team
+    /// or the role's default. The daemon checks it against its catalog and the role's model
+    /// list; the saved team is never changed. Use it only when the person asked for that worker.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::core::team::present_choice"
+    )]
+    #[schemars(with = "crate::core::team::Assignment")]
+    pub assignment: Option<crate::core::team::Assignment>,
 }
 
 /// `session`'s default (design, § MCP tools: `#[serde(default = "fresh")]`).
@@ -516,14 +526,19 @@ impl DelegateArgs {
         Ok(SessionSpec::Resume(agent))
     }
 
-    /// The validated request, as `core` takes it.
+    /// The validated request, as `core` takes it, and the per-run worker choice beside it.
     ///
-    /// `model` is `None` — `delegate` accepts no model over MCP (design, § Security: closed
-    /// enums), so the role's `defaultModel`, or the team's assignment for it, applies.
-    fn into_request(self) -> Result<DelegateRequest, PolicyError> {
+    /// The request's own `model` stays `None`: a bare model string is never accepted over MCP
+    /// (design, § Security: closed enums). `assignment` is the closed provider/model/effort
+    /// choice instead; `core` checks it against the catalog and the role's model list, and
+    /// without it the team's assignment for the role, or the role's `defaultModel`, applies.
+    fn into_request(
+        self,
+    ) -> Result<(DelegateRequest, Option<crate::core::team::Assignment>), PolicyError> {
         self.validate()?;
         let session = self.session_spec()?;
-        Ok(DelegateRequest {
+        let assignment = self.assignment;
+        let request = DelegateRequest {
             run_id: self.run_id,
             role: self.role.into(),
             task: self.task.into(),
@@ -536,7 +551,8 @@ impl DelegateArgs {
             // forwarding attaches it, so the in-process door — a terminal lead's own registration —
             // never has one to set.
             caller_run_id: None,
-        })
+        };
+        Ok((request, assignment))
     }
 }
 
@@ -1092,8 +1108,11 @@ impl Backend for CoreBackend {
     }
 
     async fn delegate(&self, args: DelegateArgs) -> Result<DelegateOut, CallToolResult> {
-        let req = args.into_request().map_err(|err| deny(&err))?;
-        self.0.delegate(req).await.map_err(|err| fail(&err))
+        let (req, assignment) = args.into_request().map_err(|err| deny(&err))?;
+        self.0
+            .delegate_assigned(req, assignment)
+            .await
+            .map_err(|err| fail(&err))
     }
 
     async fn submit_plan(&self, args: SubmitPlanArgs) -> Result<PlanStartOut, CallToolResult> {
@@ -1206,7 +1225,9 @@ impl<B: Backend> AcpServer<B> {
                        diff is ready to integrate it opens a gate. Human approval is the default \
                        (`acp gate approve <gateId>` or the ACP Mac app); an opted-in designated \
                        lead may use the authenticated proxy's `resolve_gate` with current evidence. \
-                       Direct MCP cannot approve. Bounds the schema cannot \
+                       Direct MCP cannot approve. `assignment` picks this role's provider and \
+                       model for a new run only: the daemon validates it, the saved team is \
+                       unchanged, and a recorded run keeps its choice. Bounds the schema cannot \
                        state: `task.files` entries must be repo-relative with no `..` segment, no \
                        NUL and no newline; `baseRef` must not begin with `-`; \
                        `session:\"resume:<agentId>\"` must name a live, resumable agent of this \

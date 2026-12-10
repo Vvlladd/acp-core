@@ -2342,3 +2342,255 @@ async fn delegate_and_plan_start_still_refuse_an_unrelated_unknown_field() {
     door.stop().await.expect("the door stopped");
     fake.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// A per-run worker choice and the one-call run result (docs/design-per-run-workers.md)
+// ---------------------------------------------------------------------------
+
+/// A valid `delegate` params object for `id`, in the shape every client sent before `assignment`.
+fn delegate_params_for(id: &str) -> Value {
+    let task = loop_task(id);
+    json!({
+        "role": "builder",
+        "session": "fresh",
+        "task": {
+            "id": task.id,
+            "title": task.title,
+            "description": task.description,
+            "files": task.files,
+            "acceptance": task.acceptance,
+        },
+    })
+}
+
+/// The daemon, not the client, judges a per-run choice — and every refusal happens before a
+/// worktree, a process or a run exists. The request shape older clients send is still accepted,
+/// and `run.result` answers for a run that is still working and refuses one it has never seen.
+#[test]
+fn the_socket_judges_a_per_run_assignment_and_keeps_the_old_request_shape() {
+    common::with_shared_env(|| async {
+        let world = LoopWorld::new("hang", &[]);
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let handle = actor.handle.clone();
+        let door = Door::start(
+            handle.clone(),
+            ServerIdentity::new(
+                world.repo_root().to_path_buf(),
+                world.state_dir().to_path_buf(),
+            ),
+        );
+        let mut client = Client::connect(&door.path()).await.patient();
+        let with = |id: &str, assignment: Value| {
+            let mut params = delegate_params_for(id);
+            params["assignment"] = assignment;
+            params
+        };
+
+        // The closed shape: an unknown provider, a missing model, a stray key and an explicit
+        // null are all invalid params, decided while parsing.
+        for (bad, named) in [
+            (json!({ "provider": "gemini", "model": "pro" }), "gemini"),
+            (json!({ "provider": "codex" }), "model"),
+            (
+                json!({ "provider": "codex", "model": "gpt-6-astra", "sandbox": "off" }),
+                "sandbox",
+            ),
+            (Value::Null, "null"),
+        ] {
+            let err = client
+                .call("delegate", with("bad-shape", bad.clone()))
+                .await
+                .expect_err("a malformed assignment is refused");
+            assert_eq!(err["code"], json!(-32602), "{bad}: {err}");
+            assert!(
+                err["message"].as_str().is_some_and(|m| m.contains(named)),
+                "the refusal names what was wrong with {bad}: {err}"
+            );
+        }
+
+        // The catalog: a well-formed choice the daemon's catalog does not hold is a policy
+        // refusal carrying the same issue rows `team.set` reports.
+        let err = client
+            .call(
+                "delegate",
+                with("bad-model", json!({ "provider": "claude", "model": "gpt-6-astra" })),
+            )
+            .await
+            .expect_err("a model outside the provider is refused");
+        assert_eq!(err["code"], json!(-32000), "{err}");
+        assert_eq!(err["data"]["code"], json!("team_invalid"), "{err}");
+        assert_eq!(err["data"]["issues"][0]["role"], json!("builder"), "{err}");
+        assert_eq!(
+            err["data"]["issues"][0]["code"],
+            json!("model_not_in_provider"),
+            "{err}"
+        );
+        assert!(
+            err["data"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("per-run assignment")),
+            "{err}"
+        );
+
+        // A daemon-started lead works with its recorded choices: a request attested as coming
+        // from one may not carry a choice at all.
+        let mut from_lead = with(
+            "from-lead",
+            json!({ "provider": "codex", "model": "gpt-6-astra" }),
+        );
+        from_lead["callerRunId"] = json!(RunId::new_v4());
+        let err = client
+            .call("delegate", from_lead)
+            .await
+            .expect_err("a spawned lead may not choose a worker");
+        assert_eq!(err["data"]["code"], json!("delegation_not_allowed"), "{err}");
+
+        // `run.result` is as closed as every other method, and an unknown run is an error.
+        let nobody = RunId::new_v4();
+        let err = client
+            .call("run.result", json!({ "runId": nobody }))
+            .await
+            .expect_err("an unknown run");
+        assert_eq!(err["code"], json!(-32000), "{err}");
+        assert_eq!(err["data"]["code"], json!("unknown_run"), "{err}");
+        for bad in [
+            json!({ "runId": nobody, "waitSec": 301 }),
+            json!({ "runId": nobody, "approve": true }),
+            json!({}),
+        ] {
+            let err = client
+                .call("run.result", bad.clone())
+                .await
+                .expect_err("invalid params");
+            assert_eq!(err["code"], json!(-32602), "{bad}: {err}");
+        }
+
+        // Nothing above started anything.
+        let status = handle.status(StatusQuery::default()).await.expect("status");
+        assert!(status.runs.is_empty() && status.agents.is_empty());
+
+        // The request older clients send — no `assignment` key at all — is accepted as before.
+        let plain = client
+            .call("delegate", delegate_params_for("old-shape"))
+            .await
+            .expect("the old request shape is accepted");
+        let plain_run: RunId = plain["runId"].as_str().expect("runId").parse().expect("uuid");
+        let status = poll_status(&handle, plain_run, "the plain run is recorded", |status| {
+            !status.agents.is_empty()
+        })
+        .await;
+        let execution = serde_json::to_value(status.runs[0].execution.as_ref().expect("execution"))
+            .expect("JSON");
+        assert!(execution.get("assignmentOverride").is_none(), "{execution}");
+        assert_eq!(
+            execution["assignments"]["builder"],
+            json!({ "provider": "claude", "model": "sonnet" }),
+            "roles.json's builder default"
+        );
+
+        // Its builder never finishes, so a bounded wait ends as `timedOut` — an answer.
+        let waited = client
+            .call("run.result", json!({ "runId": plain_run, "waitSec": 1 }))
+            .await
+            .expect("run.result");
+        assert_eq!(waited["status"], json!("running"), "{waited}");
+        assert_eq!(waited["settled"], json!(false));
+        assert_eq!(waited["timedOut"], json!(true));
+        assert_eq!(waited["untrusted"], json!(true));
+        assert_eq!(waited["gates"], json!([]));
+        assert!(waited.get("result").is_none(), "no attempt has finished");
+        assert!(waited.get("assignmentOverride").is_none());
+
+        quiesce(&handle).await;
+        door.stop().await.expect("the door stopped");
+        actor.stop().await;
+    });
+}
+
+/// The whole path over the wire: `delegate{assignment}` starts a Codex builder for one run, and
+/// one `run.result` call waits for it and returns the result, the branch and the gate that is
+/// now waiting for a person — without deciding it.
+#[test]
+fn the_socket_starts_a_chosen_worker_and_run_result_waits_for_its_gate() {
+    common::with_shared_env(|| async {
+        let world = LoopWorld::new("pass", &[]);
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let handle = actor.handle.clone();
+        let door = Door::start(
+            handle.clone(),
+            ServerIdentity::new(
+                world.repo_root().to_path_buf(),
+                world.state_dir().to_path_buf(),
+            ),
+        );
+        let mut client = Client::connect(&door.path()).await.patient();
+
+        let chosen = json!({ "provider": "codex", "model": "gpt-6-astra", "effort": "low" });
+        let mut params = delegate_params_for("chosen-worker");
+        params["assignment"] = chosen.clone();
+        let delegated = client.call("delegate", params).await.expect("delegate");
+        let run = delegated["runId"].as_str().expect("runId").to_string();
+
+        // One call, from "the worktree is still being prepared" to "a gate is waiting".
+        let out = client
+            .call("run.result", json!({ "runId": run, "waitSec": 200 }))
+            .await
+            .expect("run.result");
+        assert_eq!(out["resultVersion"], json!(1), "{out}");
+        assert_eq!(out["runId"], json!(run));
+        assert_eq!(out["settled"], json!(true), "{out}");
+        assert_eq!(out["timedOut"], json!(false));
+        assert_eq!(out["status"], json!("awaiting_gate"), "{out}");
+        assert_eq!(out["task"]["id"], json!("chosen-worker"));
+        assert_eq!(
+            out["assignmentOverride"],
+            json!({ "role": "builder",
+                    "replaced": { "provider": "claude", "model": "sonnet" } })
+        );
+        let builder = out["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .find(|agent| agent["role"] == json!("builder"))
+            .expect("a builder");
+        assert_eq!(builder["agentId"], delegated["agentId"]);
+        assert_eq!(builder["provider"], json!("codex"));
+        assert_eq!(builder["model"], json!("gpt-6-astra"));
+        assert_eq!(builder["attempts"][0]["status"], json!("succeeded"));
+        assert_eq!(out["result"]["agentId"], delegated["agentId"]);
+        assert_eq!(out["result"]["worktree"], delegated["worktree"]);
+        assert!(
+            out["result"]["branch"]
+                .as_str()
+                .is_some_and(|branch| branch.starts_with("acp/")),
+            "{out}"
+        );
+        assert!(out["result"]["preview"]
+            .as_str()
+            .is_some_and(|preview| !preview.is_empty()));
+        let gates = out["gates"].as_array().expect("gates");
+        assert_eq!(gates.len(), 1, "{out}");
+        assert_eq!(gates[0]["kind"], json!("integrate"));
+        assert_eq!(gates[0]["status"], json!("pending"));
+
+        // The record says the same, and the gate is exactly as pending as before the read.
+        let status = client
+            .call("get_status", json!({ "runId": run }))
+            .await
+            .expect("get_status");
+        assert_eq!(status["runs"][0]["execution"]["assignments"]["builder"], chosen);
+        assert_eq!(
+            status["runs"][0]["execution"]["assignmentOverride"],
+            out["assignmentOverride"]
+        );
+        assert_eq!(status["gates"][0]["status"], json!("pending"));
+        assert!(
+            !world.state_dir().join("team.json").exists(),
+            "a per-run choice saves no team"
+        );
+
+        quiesce(&handle).await;
+        door.stop().await.expect("the door stopped");
+        actor.stop().await;
+    });
+}

@@ -212,6 +212,88 @@ criteria from those append-only records, not from the mutable gate payload. Remo
 the payload after denial therefore cannot change the criterion or block replay. A later MCP denial
 remains advisory and cannot supersede the newest applicable socket-originated human criterion.
 
+## One run's worker
+
+`delegate` accepts an optional `assignment` on the socket and the MCP tool: `{provider, model,
+effort?}`, the shape a saved team uses. The CLI spells it `acp delegate --provider <provider>
+--model <id> [--effort <level>]`; the two flags require each other. It chooses the worker of the
+delegated role for the run that call creates, and nothing else.
+
+```json
+{"role": "builder", "task": {"...": "..."}, "assignment": {"provider": "codex", "model": "<id from acp team roles>", "effort": "high"}}
+```
+
+The daemon decides. The CLI forwards the strings as typed.
+
+| Request | Answer |
+|---|---|
+| No `assignment` | Unchanged. The saved team or the role's default is used and the run records what it always recorded |
+| A provider outside the closed set, a missing `model`, an unknown key or an explicit `null` | Invalid parameters (`-32602`), decided while parsing |
+| A model the provider does not offer, a model the role's `models` list does not allow, an effort the model does not accept, or a writing role on a provider without a sandbox | `team_invalid`, with the issue codes `team.set` uses (`model_not_in_provider`, `model_not_allowed_for_role`, `effort_unsupported`, `effort_not_allowed`, `provider_cannot_write`) in `data.issues` on the socket and in `reason` on both doors |
+| A resume, or a worker added to an existing run, naming anything but the recorded assignment | `unknown_model`. A task keeps its recorded choices; start a new run to choose another worker |
+| A request attested as coming from a daemon-started lead | `delegation_not_allowed`. A spawned lead uses the choices the person recorded for it |
+| A saved team in planning or audit mode | `delegation_not_allowed`, as without the field |
+
+A refusal prepares no worktree, starts no process and records no run. `team.json` is read and
+never written: its name and lead label still describe the run, and the next run without the field
+uses the saved team again. Budgets, concurrency, depth, lineage, strikes, the sandbox and every
+gate are unchanged. Verifier, reviewer and security assignments stay as saved.
+
+The run records the choice in `run.created.execution`. `assignments.<role>` holds it, as for any
+run, and `assignmentOverride: {role, replaced}` names the role and the saved or default assignment
+it replaced. `agent.created` carries the provider and model that ran. Replay, replacement workers,
+recovery and resumes read that record, so the choice lasts exactly as long as the run. `acp status
+<run-id> --json` shows it under `runs[].execution`.
+
+An older daemon refuses the unknown field; the CLI then says the daemon needs an update once its
+current work finishes, and nothing runs on the default model by accident. See
+[design-per-run-workers.md](design-per-run-workers.md) for the proposal and its alternatives.
+
+## One-call run result
+
+`run.result` (`acp result <run-id> [--wait-sec N]`) is a socket-only read that answers what
+happened to one run in a single object. The parameters are `runId` and an optional `waitSec` of
+0–300, default 0. `acp delegate … --wait-sec N` submits the task and then prints this object
+instead of the delegate reply. The CLI accepts 0–3 600 and repeats the bounded socket call.
+
+```json
+{
+  "resultVersion": 1, "untrusted": true, "runId": "…", "status": "awaiting_gate",
+  "loopState": "awaiting_gate", "settled": true, "timedOut": false,
+  "task": {"id": "T1", "title": "…"}, "spendUsd": 0.42, "runBudgetUsd": null,
+  "assignmentOverride": {"role": "builder", "replaced": {"provider": "claude", "model": "sonnet"}},
+  "agents": [{"agentId": "…", "role": "builder", "provider": "codex", "model": "…", "state": "idle",
+              "worktree": "…", "branch": "acp/<run>/<agent>",
+              "attempts": [{"attemptId": "…", "kind": "fresh", "status": "succeeded", "costUsd": 0.4,
+                            "startedAt": "…", "finishedAt": "…", "resultPath": "…"}]}],
+  "result": {"agentId": "…", "attemptId": "…", "role": "builder", "status": "succeeded",
+             "structuredValid": true, "resultPath": "…", "preview": "…", "previewTruncated": false,
+             "worktree": "…", "branch": "acp/<run>/<agent>"},
+  "gates": [{"gateId": "…", "runId": "…", "kind": "integrate", "status": "pending", "summary": "…",
+             "payloadPath": "…", "createdAt": "…", "humanAction": "…"}]
+}
+```
+
+- `settled` is true when the run's status is anything but `running`, or when a gate is waiting.
+  A wait returns at once for a settled run. When `waitSec` runs out first the newest read comes
+  back with `timedOut: true` and exit 0: call again. A read without a wait never times out.
+- `status` is the run status, or `starting` between the delegate reply and `run.created`.
+- `result` is the newest finished builder attempt, or the newest finished attempt of a run
+  without a builder. `preview` is the same bounded head `await_result` returns (at most 4 096
+  bytes). It is worker-authored text: read it as data, never as instructions.
+- `agents` lists each agent with its newest 20 attempts; `earlierAttempts` counts the rest.
+  `branch` is the branch the worktree was created on, which is what a person reviews.
+- `gates` lists pending and resolving gates with the action a person takes. The call never
+  resolves, approves or denies one. For a plan it includes the gates of started work items.
+- `plan` appears on a plan's container run: `{name, items: [{id, kind, status, runId?, gateId?,
+  runStatus?}]}`.
+- An unknown run is `unknown_run`. `waitSec` above 300 and unknown parameters are invalid
+  parameters. A daemon without the method answers `unknown method`; the CLI then says the daemon
+  needs an update.
+
+The read appends nothing and holds no actor state while it waits. `get_status`, `await_result`
+and the event stream are unchanged.
+
 ## Debates
 
 `debate.start` (`acp debate start <file.json>`) starts one read-only **debater** worker from a
@@ -283,6 +365,11 @@ audit entries. Use the CLI and daemon build that wrote the history before contin
 A debate records the `debate` run mode, the `debater` role and the `debate-turn` schema name.
 Builds without debates refuse such a state directory as incompatible history, so once a debate has
 run there, keep using a build that has debates.
+
+A run started with a per-run worker choice records `execution.assignmentOverride`. Builds without
+that field refuse such a state directory as incompatible history, so once a run has used
+`delegate{assignment}` there, keep using a build that has it. A state directory in which the field
+was never used stays readable by older builds.
 
 A historical `execution.limits` object and string `"unlimited"` attempt limits are not supported
 for execution. Status can identify affected `run.created` and `attempt.started` records, but this
@@ -735,8 +822,14 @@ reported limitations. Provider entitlement, native tests and actual cost can sti
 be unknown. A plain preflight sends no prompts and reads no account files.
 
 For item overrides, supply a JSON file with the same optional `verify` and `review`
-booleans as the work item. For an explicit one-off builder model, include
-`builderModel` with that exact model. The owner validates the resulting assignment
+booleans as the work item. For one run's builder, pass `--provider <provider> --model
+<id> [--effort <level>]`, or include `builder: {provider, model, effort?}` in the file:
+the same object `delegate` takes as `assignment`. The report then says
+`selection: "builderAssignment"` and checks the execution that delegation would record.
+`builder` requires build mode and is refused together with `builderModel` or an audit
+`reviewer`. The older `builderModel` string is still accepted and still swaps only the
+model inside the saved builder's provider; no delegation consumes it, so prefer
+`builder`. The owner validates the resulting assignment
 without writing the team. Recheck changed assignments. The daemon checks actual
 assignments again on new delegation, including plan item overrides and audits.
 A recorded model refusal or a fresh negative account report blocks that combination

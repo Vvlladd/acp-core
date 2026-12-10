@@ -124,6 +124,26 @@ sequenceDiagram
     CLI->>Core: debate.end, run Completed
 ```
 
+### Choose one run's worker and read its result
+
+Proposed on an unreleased branch and awaiting the owner's review:
+[design](docs/design-per-run-workers.md).
+
+`acp delegate --role builder --provider <provider> --model <id> [--effort <level>]` starts one
+run on a worker other than the saved team's, without editing `team.json`. The daemon checks the
+choice against its catalog and the role's model list, records it on the run and refuses it for an
+existing run or a daemon-started lead. `acp team preflight --provider … --model …` checks the same
+choice first. `acp result <run-id> [--wait-sec N]`, or `--wait-sec N` on `acp delegate`, prints
+one JSON object with the run's status, each agent's attempts, the result path and a bounded
+preview, the branch to review and the gates waiting for a person. It reads only and never decides
+a gate. [Worker choice](docs/PROTOCOL.md#one-runs-worker) ·
+[Run result](docs/PROTOCOL.md#one-call-run-result)
+
+```sh
+acp delegate --role builder --provider codex --model gpt-6-astra --effort high \
+  --accept "add(1, 2) === 3" --wait-sec 600 "Add src/adder.ts exporting add(a, b)."
+```
+
 ## Architecture
 
 ### HLD — clients, runtime and authority

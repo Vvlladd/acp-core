@@ -27,6 +27,7 @@ pub mod policy;
 pub mod preflight;
 pub mod recovery;
 pub mod registry;
+pub mod result;
 pub mod retention;
 pub mod supervisor;
 pub mod team;
@@ -252,6 +253,10 @@ pub enum Command {
     },
     Delegate {
         req: DelegateRequest,
+        /// The caller's per-run worker choice for the delegated role, or `None` for the saved
+        /// team's. Carried beside the request: internal retries and replacements build a
+        /// [`DelegateRequest`] too, and none of them may choose a worker.
+        assignment: Option<team::Assignment>,
         reply: Reply<DelegateOut>,
     },
     SendMessage {
@@ -267,6 +272,11 @@ pub enum Command {
     Status {
         query: StatusQuery,
         reply: Reply<StatusOut>,
+    },
+    /// The one-call run summary (socket `run.result`). A read: it never parks and changes nothing.
+    RunResult {
+        run: RunId,
+        reply: Reply<result::RunResult>,
     },
     RunBudget {
         request: RunBudgetRequest,
@@ -302,7 +312,7 @@ pub enum Command {
     AuthorizeLead { run: RunId, peer: Option<PeerProcess>, proof: Option<HumanProof>, reply: Reply<LeadAuthorized> },
     ConfirmedGate { gate: GateId, approve: bool, feedback: Option<String>, by: Actor, proof: HumanProof, reply: Reply<GateResolution> },
     LeadResolve { decision: LeadDecision, peer: Option<PeerProcess>, reply: Reply<GateResolution> },
-    SocketDelegate { req: DelegateRequest, peer: Option<PeerProcess>, terminal_lead_requested: bool, reply: Reply<(DelegateOut, Option<uuid::Uuid>)> },
+    SocketDelegate { req: DelegateRequest, peer: Option<PeerProcess>, terminal_lead_requested: bool, assignment: Option<team::Assignment>, reply: Reply<(DelegateOut, Option<uuid::Uuid>)> },
     SocketStartPlan { plan: plan::Plan, caller_run_id: Option<RunId>, peer: Option<PeerProcess>, terminal_lead_requested: bool, reply: Reply<(PlanStartOut, Option<uuid::Uuid>)> },
 
     // Completions posted by helper tasks so the mailbox never awaits slow I/O (decision 11).
@@ -983,10 +993,10 @@ impl Core {
                 let _ = reply.send(out);
                 self.after_turn().await;
             }
-            Command::Delegate { req, reply } => {
+            Command::Delegate { req, assignment, reply } => {
                 // Policy runs inline; the worktree and the spawn are helper tasks, so this replies
                 // before either finishes (design, § `src/core/loop.rs`).
-                let out = self.delegate(req);
+                let out = self.delegate_assigned(req, assignment);
                 let _ = reply.send(out);
                 self.after_turn().await;
             }
@@ -1018,6 +1028,9 @@ impl Core {
             Command::Status { query, reply } => {
                 let out = self.status(&query);
                 let _ = reply.send(Ok(out));
+            }
+            Command::RunResult { run, reply } => {
+                let _ = reply.send(self.run_result(run));
             }
             Command::RunBudget { request, by, reply } => {
                 let out = self.update_run_budget(request, by).await;
@@ -1071,8 +1084,8 @@ impl Core {
                 }
                 self.after_turn().await;
             }
-            Command::SocketDelegate { req, peer, terminal_lead_requested, reply } => {
-                let _ = reply.send(self.delegate_from_socket(req, peer.as_ref(), terminal_lead_requested));
+            Command::SocketDelegate { req, peer, terminal_lead_requested, assignment, reply } => {
+                let _ = reply.send(self.delegate_from_socket(req, peer.as_ref(), terminal_lead_requested, assignment));
                 self.after_turn().await;
             }
             Command::SocketStartPlan { plan, caller_run_id, peer, terminal_lead_requested, reply } => {
@@ -2250,7 +2263,11 @@ impl CoreHandle {
         self.ask(|reply| Command::LeadResolve { decision, peer, reply }).await
     }
     pub async fn socket_delegate(&self, req: DelegateRequest, peer: Option<PeerProcess>, terminal_lead_requested: bool) -> Result<(DelegateOut, Option<uuid::Uuid>), CoreError> {
-        self.ask(|reply| Command::SocketDelegate { req, peer, terminal_lead_requested, reply }).await
+        self.socket_delegate_assigned(req, peer, terminal_lead_requested, None).await
+    }
+    /// [`CoreHandle::socket_delegate`] with the caller's per-run worker choice (`delegate{assignment}`).
+    pub async fn socket_delegate_assigned(&self, req: DelegateRequest, peer: Option<PeerProcess>, terminal_lead_requested: bool, assignment: Option<team::Assignment>) -> Result<(DelegateOut, Option<uuid::Uuid>), CoreError> {
+        self.ask(|reply| Command::SocketDelegate { req, peer, terminal_lead_requested, assignment, reply }).await
     }
     pub async fn socket_start_plan(&self, plan: plan::Plan, caller_run_id: Option<RunId>, peer: Option<PeerProcess>, terminal_lead_requested: bool) -> Result<(PlanStartOut, Option<uuid::Uuid>), CoreError> {
         self.ask(|reply| Command::SocketStartPlan { plan, caller_run_id, peer, terminal_lead_requested, reply }).await
@@ -2431,7 +2448,20 @@ impl CoreHandle {
     /// [`CoreError::Policy`] when the delegation is refused, [`CoreError::Unavailable`] when the
     /// actor is gone.
     pub async fn delegate(&self, req: DelegateRequest) -> Result<DelegateOut, CoreError> {
-        self.ask(|reply| Command::Delegate { req, reply }).await
+        self.delegate_assigned(req, None).await
+    }
+
+    /// [`CoreHandle::delegate`] with the caller's per-run worker choice for the delegated role.
+    /// The daemon validates it against the catalog; the saved team is read and never written.
+    ///
+    /// # Errors
+    /// As [`CoreHandle::delegate`], plus `TeamInvalid` for a choice the catalog refuses.
+    pub async fn delegate_assigned(
+        &self,
+        req: DelegateRequest,
+        assignment: Option<team::Assignment>,
+    ) -> Result<DelegateOut, CoreError> {
+        self.ask(|reply| Command::Delegate { req, assignment, reply }).await
     }
 
     /// Read the current recovery eligibility without starting work.

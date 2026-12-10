@@ -178,10 +178,29 @@ submits and then prints the same object instead of the delegate reply.
 
 ## Open questions for the owner
 
-1. Is `assignmentOverride` in `run.created` acceptable given the downgrade rule, or should the
-   marker live outside the strict execution record?
-2. When the chosen builder shares the reviewer's provider, should the run warn, refuse or swap
-   the reviewer? Today it runs as configured, like a saved team with that pairing.
-3. Should a daemon-started lead be allowed the field once the person opted that lead in?
-4. Should `builderModel` be removed in a later protocol revision?
-5. Is `acp result` wanted as an MCP tool for host leads that do not shell out?
+Each question has the lead's recommended answer from 10 December 2026. The code on `main` already
+behaves as recommended, so accepting an answer changes nothing. The owner has not confirmed them.
+
+1. **Is `assignmentOverride` in `run.created` acceptable given the downgrade rule, or should the
+   marker live outside the strict execution record?**
+   Recommended: keep it in the record. The execution record is what replay and audit read. A
+   marker stored elsewhere would let an older build replay the run as if the saved team had
+   built it, which is a wrong audit trail instead of a refusal. The cost is the downgrade rule
+   debates already carry, and it reaches only state directories that used the feature.
+2. **When the chosen builder shares the reviewer's provider, should the run warn, refuse or swap
+   the reviewer?**
+   Recommended: run it and warn. Refusing strands a person who has one provider available, and
+   swapping the reviewer changes a saved choice and its cost without being asked. The daemon
+   stays as it is. The plugin helper adds the warning to its reply from distribution 0.2.12.
+3. **Should a daemon-started lead be allowed the field once the person opted that lead in?**
+   Recommended: no. "A model cannot pick a costlier worker than the person configured" is a rule
+   with no exceptions today, and a host lead already covers the use. Revisit it only for a real
+   workflow, and then bind the permission to one run with a cost limit.
+4. **Should `builderModel` be removed in a later protocol revision?**
+   Recommended: yes, with protocol version 2 and not before. It is already out of the
+   documentation. Its one known caller is the plugin helper's fallback for runtimes that
+   predate the `builder` field, so it can go once the plugin's minimum runtime has that field.
+5. **Is `acp result` wanted as an MCP tool for host leads that do not shell out?**
+   Recommended: not now. Claude Code and Codex both shell out, `get_status` and `await_result`
+   already return the same data over MCP, and a tenth lead tool adds its description to every
+   lead's context. Add it when a host without a shell needs it.

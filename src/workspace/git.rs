@@ -4691,6 +4691,51 @@ mod tests {
         assert!(worktree.join("new-owner-data").exists());
     }
 
+    /// The plugin's QRSPI flow runs one task at a time and starts each from the branch the
+    /// previous run left, while that run's worktree is still checked out.
+    #[tokio::test]
+    async fn a_task_starts_from_an_earlier_run_branch_that_is_still_checked_out() {
+        let (_fixture, repo, sha) = retirement_repo();
+        let first_branch = "acp/0123456789abcdef0123456789abcdef/ab12cd34";
+        let first = repo.join(".acp/worktrees/0123456789abcdef0123456789abcdef/ab12cd34");
+        std::fs::create_dir_all(first.parent().expect("parent")).expect("worktree parent");
+        add_worktree(&repo, &first, first_branch, &sha)
+            .await
+            .expect("first run worktree");
+        std::fs::write(first.join("slice-one.txt"), "first slice\n").expect("first change");
+        command(&first, &["add", "slice-one.txt"]);
+        command(&first, &["commit", "-m", "first slice"]);
+
+        assert!(crate::core::policy::is_valid_base_ref(first_branch));
+        let base = resolve_ref(&repo, first_branch)
+            .await
+            .expect("the run branch resolves as a base");
+        assert_ne!(base, sha, "the base is the first run's commit");
+
+        let second = repo.join(".acp/worktrees/fedcba9876543210fedcba9876543210/ef56ab78");
+        std::fs::create_dir_all(second.parent().expect("parent")).expect("worktree parent");
+        add_worktree(
+            &repo,
+            &second,
+            "acp/fedcba9876543210fedcba9876543210/ef56ab78",
+            &base,
+        )
+        .await
+        .expect("second run worktree");
+        assert_eq!(
+            std::fs::read_to_string(second.join("slice-one.txt")).expect("carried change"),
+            "first slice\n",
+        );
+        assert!(
+            first.join("slice-one.txt").exists(),
+            "the first worktree is untouched"
+        );
+        assert!(
+            !repo.join("slice-one.txt").exists(),
+            "the checkout is untouched"
+        );
+    }
+
     #[tokio::test]
     async fn retirement_restart_recovers_each_irreversible_handoff_boundary() {
         let (fixture, repo, sha) = retirement_repo();

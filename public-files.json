@@ -62,6 +62,7 @@
     "schemas/review-verdict.json",
     "schemas/verify-report.json",
     "scripts/check-source.py",
+    "scripts/codex-sandbox-probe.py",
     "scripts/install-source.sh",
     "src/bin/fake-claude.rs",
     "src/bin/fake-codex.rs",

@@ -26,7 +26,11 @@ report is a worker assertion. ACP validates eligible paths, coverage and hashes.
 
 Claude and Codex sandbox behavior is provider- and version-specific. The spawned Codex lead is
 pinned to `codex-cli 0.171.0-alpha.13`. The writing-worker sandbox has a separate measurement
-baseline at `codex-cli 0.132.0` and Doctor warns on drift. Use the executable catalog and Doctor
+baseline at `codex-cli 0.132.0` and Doctor warns on drift. After a Codex upgrade,
+`python3 scripts/codex-sandbox-probe.py` re-measures a worker's write and connection limits with
+Codex's own sandbox command and the worker's settings. It starts no model and is not a worker
+run. On 11 December 2026 it found the baseline's limits on `codex-cli 0.177.0-alpha.2.1`: a
+writer could write only inside its worktree. Use the executable catalog and Doctor
 before provider work. Dated rates are estimates,
 and a model with no rate may have incomplete dollar accounting.
 

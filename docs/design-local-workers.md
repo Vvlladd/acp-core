@@ -143,14 +143,14 @@ running exactly the assignment that it is given.
 
 | Step | Behavior |
 |---|---|
-| Opt in | `acp_flow.py default-model --local-first on --fallback-provider P --fallback-model M` writes the policy into the existing `flow-defaults.json`. Only that explicit command writes it |
-| Choose | `acp_flow.py delegate` with the policy on, `local-models` installed, and one or two supported files: read `local-models status` and skip local when the GPU or proposal lock is busy. Otherwise run `local-models route`, which loads no model. A local route delegates with `--provider local`. Anything else uses the person's normal builder |
-| Report | Every reply says that the saved local-first policy chose the builder, and names the fallback |
-| Fall back | On `provider_model_unavailable`, `provider_usage_limit` or a run that ends failed with its strikes spent, start one new run with the named fallback assignment. Reuse the task id, so both tools' ledgers join under one key (LocalModels ADR-0105) |
-| The local run after a fallback | It stays blocked or failed, with its worktree preserved. The helper cannot cancel or clean up a run. The reply names the run, and a person closes it with the usual cleanup |
-| Command surface | The helper's `ALLOWED` list and `check_package.py` gain exactly `local-models status`, `route`, `budget record` and `budget task`. They do not gain `run`. A model starts only inside an ACP local attempt |
+| Opt in | `acp_flow.py default-model --local-first on [--local-model M] [--fallback-provider P --fallback-model M]` saves the policy in the existing `flow-defaults.json`. Only that explicit command writes it, and saving a model keeps it |
+| Choose | `acp_flow.py delegate` for the builder, with no `--to` or `--model`, in build mode, naming one or two `.py`, `.rs` or `.swift` files. The helper reads `local-models status` and skips local when the GPU or proposal lock is busy. Then the daemon's own `team preflight --provider=local` decides, because the worker's `PATH` is the daemon's. A passing preflight delegates with `--provider local` |
+| Report | Every such reply carries `localFirst`: whether the local builder was chosen, why it was skipped, the fallback and any declined run |
+| Fall back | The helper watches the local run for up to 150 seconds, which covers the worker's two 60-second launcher checks. On `provider_model_unavailable` or `provider_usage_limit` it starts one new run with the saved fallback under the same task id |
+| Later declines | `result` on a blocked local run names the fallback command in `next`. It never starts work |
+| The local run after a fallback | It stays blocked with its worktree kept. The helper cannot cancel or clean up a run. The reply names the run, and a person closes it with the usual cleanup |
+| Command surface | The helper's `acp` list is unchanged. Its launcher list is `local-models status` alone, pinned by `check_package.py`. The helper does not call `route`, which starts a workspace daemon for the main checkout, and it does not call `run` |
 | No fallback named | Stop with `needs_human` and the typed reason. Never pick a paid model the person did not name |
-| Record | When the run is integrated, record the job as accepted with `local-models budget record`. When the gate is denied or the run fails, record it as rejected. A person still decides the gate |
 
 ## What the log records
 
@@ -265,3 +265,10 @@ These are for that framework's maintainers. This design does not edit that repos
   `provider_model_unavailable` blocks later runs on the same assignment until a person acts. A
   local one describes one brief, so it would otherwise switch the local builder off after the
   first task the launcher routes to the lead.
+- The plugin helper calls no `route` and no `budget` command. The worker routes the brief in its
+  own worktree, and `run --task-id` already records each local try in the launcher's ledger.
+- A failed local run that spends its strikes is not retried on the fallback automatically.
+  `result` names the fallback, and the lead repeats the call.
+- Questions 2 and 3 are implemented as recommended: the fallback lives in the plugin helper, and
+  the launcher's `check` is never sent. Question 4 is not: QRSPI slices go through `acp plan`,
+  which uses the saved team.

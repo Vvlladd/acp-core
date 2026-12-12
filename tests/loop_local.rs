@@ -21,7 +21,10 @@ use agent_control_plane::core::types::{
 };
 use serde_json::json;
 
-use common::{delegate_builder, embedded_roles, pick, start_actor, wait_for_log, ActorOpts, LoopWorld};
+use common::{
+    delegate_builder, embedded_roles, pick, roles_with_attempt_timeout, start_actor, wait_for_log,
+    ActorOpts, LoopWorld,
+};
 
 static LOCAL: Once = Once::new();
 
@@ -246,6 +249,51 @@ fn a_review_failure_resumes_the_local_builder_with_its_session() {
         for call in &briefs {
             let args: Vec<&str> = call["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
             assert!(args.windows(2).any(|w| w == ["--task-id", "local-repair"]), "{args:?}");
+        }
+        actor.stop().await;
+    });
+}
+
+/// The attempt deadline signals the worker's process group, and the launcher is in it: a launcher
+/// that never answers is gone once the attempt has timed out, so its proposal lock is released.
+#[test]
+fn a_timeout_ends_the_launcher_with_the_worker() {
+    common::with_shared_env(|| async {
+        let world = world("slow");
+        let pids = world.repo_root().join(".acp-fake-local.pids");
+        let config = json!({"scenario": "slow", "pids": pids});
+        std::fs::write(world.repo_root().join(".acp-fake-local.json"), config.to_string()).unwrap();
+        let actor = start_actor(&world, roles_with_attempt_timeout(2), ActorOpts::default());
+        let handle = actor.handle.clone();
+        let out = handle
+            .delegate_assigned(delegate_builder(task("local-slow")), Some(local("auto", None)))
+            .await
+            .expect("delegate");
+        wait_for_log(&world, &out.run_id, "the first local attempt timed out", |events| {
+            !pick(events, |payload| match payload {
+                EventPayload::AttemptFinished { status: AttemptStatus::Timeout, .. } => Some(()),
+                _ => None,
+            })
+            .is_empty()
+        })
+        .await;
+        let first = std::fs::read_to_string(&pids).expect("the launcher ran");
+        let pid = first.lines().next().expect("a pid").trim().to_string();
+        let alive = |pid: &str| Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while alive(&pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!alive(&pid), "launcher {pid} outlived its timed-out attempt");
+        // A resumed attempt's launcher goes with the cancelled builder, so the test leaves none.
+        handle.cancel(out.agent_id).await.ok();
+        common::quiesce(&handle).await;
+        for pid in std::fs::read_to_string(&pids).unwrap().lines() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while alive(pid.trim()) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(!alive(pid.trim()), "launcher {pid} outlived the cancelled builder");
         }
         actor.stop().await;
     });

@@ -334,8 +334,8 @@ When the verifier or reviewer sends the builder back, the resumed attempt keeps 
 quotes the findings into the brief as data and passes the same `--task-id`.
 
 A cancel or timeout signals the worker's process group, which includes the launcher, so the
-launcher's proposal lock is released. A model server that the launcher started in its own session
-may still finish the request.
+launcher's proposal lock is released. A test with a launcher that never answers checks this. A
+model server that the launcher started in its own session may still finish the request.
 
 A local attempt reports no token usage and costs nothing in the run's spend. `agent.created`
 records provider `local`. Offline evidence is never attached to a local builder. `acp doctor`

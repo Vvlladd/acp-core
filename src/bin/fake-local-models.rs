@@ -4,7 +4,8 @@
 //! first `.acp-fake-local.json` found by walking up from `--workspace` (or the current directory),
 //! which a test writes outside every worktree. Keys:
 //!   `scenario` — `good` (default), `busy`, `bad_version`, `lead`, `route_error`, `outside`,
-//!                `no_patch`, `failed` or `mode`
+//!                `no_patch`, `failed`, `mode` or `slow`
+//!   `pids`     — with `slow`, a file that receives the `run` process's pid, one per line
 //!   `log`      — a file that receives one `{command, args, brief}` JSON line per call
 //!
 //! `status` answers with the launcher's version-1 report. `route` reads the brief and answers with
@@ -66,6 +67,16 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         },
+        "run" if scenario == "slow" => {
+            // Stands in for a model that never answers: only a signal ends it.
+            if let Some(pids) = config.get("pids").and_then(Value::as_str) {
+                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(pids) {
+                    let _ = writeln!(file, "{}", std::process::id());
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(600));
+            ExitCode::FAILURE
+        }
         "run" => run(&scenario, &workspace, &brief),
         _ => {
             eprintln!("fake local-models: unsupported command {command:?}");

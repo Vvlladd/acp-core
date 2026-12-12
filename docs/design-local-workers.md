@@ -146,7 +146,7 @@ running exactly the assignment that it is given.
 | Opt in | `acp_flow.py default-model --local-first on [--local-model M] [--fallback-provider P --fallback-model M]` saves the policy in the existing `flow-defaults.json`. Only that explicit command writes it, and saving a model keeps it |
 | Choose | `acp_flow.py delegate` for the builder, with no `--to` or `--model`, in build mode, naming one or two `.py`, `.rs` or `.swift` files. The helper reads `local-models status` and skips local when the GPU or proposal lock is busy. Then the daemon's own `team preflight --provider=local` decides, because the worker's `PATH` is the daemon's. A passing preflight delegates with `--provider local` |
 | Report | Every such reply carries `localFirst`: whether the local builder was chosen, why it was skipped, the fallback and any declined run |
-| Fall back | The helper watches the local run for up to 150 seconds, which covers the worker's two 60-second launcher checks. On `provider_model_unavailable` or `provider_usage_limit` it starts one new run with the saved fallback under the same task id |
+| Fall back | The helper waits once on the local builder agent, 45 seconds by default, which stays under a host's shell timeout. A decline or busy GPU usually ends the attempt sooner. On `provider_model_unavailable` or `provider_usage_limit` it starts one new run with the saved fallback under the same task id. A builder still working returns `delegated` |
 | Later declines | `result` on a blocked local run names the fallback command in `next`. It never starts work |
 | The local run after a fallback | It stays blocked with its worktree kept. The helper cannot cancel or clean up a run. The reply names the run, and a person closes it with the usual cleanup |
 | Command surface | The helper's `acp` list is unchanged. Its launcher list is `local-models status` alone, pinned by `check_package.py`. The helper does not call `route`, which starts a workspace daemon for the main checkout, and it does not call `run` |
@@ -217,8 +217,11 @@ records the choice. With `local` as a new provider value, nothing else is needed
 - Unit tests: the chokepoint takes only the exact fresh and resume argv, patch confinement, hunk
   counting and the brief.
 - `tests/team.rs`: `local` is refused for the reviewer and the lead, and with an effort.
-- Not covered: a missing session line in the loop, a slow launcher killed by the attempt
-  timeout, and an older build refusing the history. That last needs an older binary.
+- A launcher that never answers is gone once the attempt times out, and a cancelled builder
+  leaves none behind. A unit test feeds the patch check a diff made with the launcher's own
+  `git diff` flags, with `index` and `\ No newline at end of file` lines, and applies it.
+- Not covered: a missing session line in the loop, and an older build refusing the history. That
+  last needs an older binary.
 
 No test starts a model. A live check needs the person's explicit go-ahead and a free GPU.
 
@@ -230,7 +233,8 @@ These are for that framework's maintainers. This design does not edit that repos
    The launcher accepts only `codex` and `claude` today, so the worker passes no `--client`.
 2. Add a `receipt_version` to `run` receipts, so ACP can refuse a shape it does not know.
 3. Confirm that `--workspace` pointing at a Git worktree resolves the named files against that
-   worktree and not the main checkout.
+   worktree and not the main checkout. The launcher's `workspace_root` resolves an explicit
+   `--workspace` to that path itself, so this is answered by its code. No live run has shown it.
 4. A way to stop, or not start, the workspace daemon that `route` and `run` start for each
    workspace. Every ACP local attempt has its own worktree, so each one leaves a daemon behind
    today.

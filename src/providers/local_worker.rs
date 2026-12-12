@@ -531,6 +531,47 @@ mod tests {
         })
     }
 
+    /// The diff LocalModels' daemon builds (`canonical_diff` in its `src/patch.rs`): `git diff`
+    /// between two trees with these flags, so it carries `index` lines and, for a file without a
+    /// final newline, `\ No newline at end of file`.
+    #[test]
+    fn a_patch_in_the_launchers_own_diff_format_is_confined_and_applies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).expect("utf-8")
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/calc.py"), "def add(a, b):\n    return a - b").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = git(&["rev-parse", "HEAD^{tree}"]).trim().to_string();
+        std::fs::write(dir.path().join("src/calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "proposal"]);
+        let proposed = git(&["rev-parse", "HEAD^{tree}"]).trim().to_string();
+        let patch = git(&[
+            "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--no-color", "--text", "--no-indent-heuristic", "--diff-algorithm=myers",
+            "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", &base, &proposed, "--",
+        ]);
+        assert!(patch.contains("\nindex ") && patch.contains("\\ No newline at end of file"), "{patch}");
+        assert_eq!(confine_patch(&patch, &["src/calc.py".to_string()]), Ok(vec!["src/calc.py".to_string()]));
+        assert!(confine_patch(&patch, &["src/other.py".to_string()]).is_err());
+
+        git(&["reset", "-q", "--hard", "HEAD~1"]);
+        git_apply(dir.path(), &patch).expect("the launcher's patch applies to the base");
+        let applied = std::fs::read_to_string(dir.path().join("src/calc.py")).unwrap();
+        assert_eq!(applied, "def add(a, b):\n    return a + b\n");
+    }
+
     #[test]
     fn the_launchers_status_report_is_read_as_ready_or_busy() {
         assert!(read_status(&report(false, false)).is_ok());

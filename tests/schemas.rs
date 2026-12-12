@@ -214,6 +214,40 @@ fn worker_output_schemas_are_closed_at_the_root() {
     }
 }
 
+/// Codex's structured-output backend answers HTTP 400 to a `oneOf` anywhere in the schema, before
+/// the worker runs. schemars emits one for an enum with a `///` comment on a single variant
+/// (a verifier run was lost to `VerifyStatus::Blocked`), so the drift test alone cannot see it.
+#[test]
+fn worker_output_schemas_contain_no_one_of() {
+    fn find(node: &Value, path: &str, hits: &mut Vec<String>) {
+        match node {
+            Value::Object(obj) => {
+                for (key, child) in obj {
+                    let at = format!("{path}/{key}");
+                    if key == "oneOf" {
+                        hits.push(at.clone());
+                    }
+                    find(child, &at, hits);
+                }
+            }
+            Value::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    find(child, &format!("{path}/{i}"), hits);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (rel, _) in generated().into_iter().filter(|(rel, _)| *rel != HANDOFF_ENVELOPE) {
+        let mut hits = Vec::new();
+        find(&checked_in(rel), "", &mut hits);
+        assert!(
+            hits.is_empty(),
+            "{rel} carries `oneOf` at {hits:?} — use `//` instead of `///` on enum variants"
+        );
+    }
+}
+
 #[test]
 fn checked_in_schemas_are_valid_draft_2020_12() {
     for (rel, _) in generated() {

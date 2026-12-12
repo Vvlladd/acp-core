@@ -1286,7 +1286,9 @@ pub struct AuditVerdict {
 pub enum VerifyStatus {
     Pass,
     Fail,
-    /// The selected checks could not run because the worker environment lacked a capability.
+    // The selected checks could not run because the worker environment lacked a capability.
+    // A `///` comment here would make schemars render the enum as a `oneOf`, which Codex's
+    // structured-output backend rejects with HTTP 400 before the verifier runs a command.
     Blocked,
     NothingToRun,
     NativePermissionRequired,

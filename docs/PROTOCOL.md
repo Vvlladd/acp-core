@@ -166,18 +166,19 @@ exactly-once guarantee.
 
 ### Long worker summaries
 
-New builder and verifier attempts can correct one formatting error during finalization.
-The only schema violation must be a top-level `summary` longer than 4,000 Unicode characters.
-Verifier fields must agree with the verdict. Repairing a pass also requires at least
-one nonblank recorded command. ACP preserves the full parsed JSON as
+New builder, verifier and debater attempts can correct one formatting error during finalization.
+Provider CLIs do not reliably enforce `maxLength`, so a long but otherwise valid answer is
+shortened, not lost. The only schema violation must be a top-level `summary` longer than 4,000
+Unicode characters, or a debate turn's `argument` longer than 2,400. Verifier fields must agree
+with the verdict. Repairing a pass also requires at least one nonblank recorded command. ACP preserves the full parsed JSON as
 `result.original.json` in that attempt directory,
-marks the shortened summary and validates the whole document again. The normal
+marks the shortened field and validates the whole document again. The normal
 `result.txt` keeps provider text. The validated document goes to `result.json`.
 The optional `summaryRepair` on `attempt.result` and the replayed attempt records
 `originalChars` and the SHA-256 of the exact original artifact in `originalSha256`.
 Use this record to identify a correction. All worker prose remains untrusted.
 
-The correction accepts at most 65,536 summary characters and 1 MiB each of original
+The correction accepts at most 65,536 characters in that field and 1 MiB each of original
 structured JSON and free text. A storage failure, conflicting prior copy or exceeded
 repair bound prevents acceptance and automatic repair of the draft. Identical copies
 can be reused after interruption. The correction itself starts no worker, changes

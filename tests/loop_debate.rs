@@ -6,6 +6,7 @@ mod common;
 use std::time::Instant;
 
 use agent_control_plane::core::{
+    handoff::HEAD_LIMIT_BYTES,
     policy::PolicyCode,
     team::Assignment,
     types::{
@@ -334,6 +335,39 @@ fn invalid_or_crashed_turns_fail_the_debate() {
             quiesce(&actor.handle).await;
             actor.stop().await;
         }
+    });
+}
+
+/// Provider CLIs do not reliably enforce `maxLength`. A turn whose only fault is a long `argument` reaches the
+/// host shortened, with the original kept beside the attempt, instead of failing the debate.
+#[test]
+fn a_long_argument_is_shortened_instead_of_failing_the_debate() {
+    common::with_shared_env(|| async {
+        let world = world("debate_long", &[]);
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let out = actor
+            .handle
+            .start_debate(request(ProviderName::Claude, "haiku", Some(1)))
+            .await
+            .unwrap();
+        let turn = await_turn(&actor.handle, out.agent_id, None).await;
+        assert!(turn.structured_valid, "{turn:#?}");
+        let argument = turn.structured.as_ref().unwrap()["argument"].as_str().unwrap();
+        assert_eq!(argument.chars().count(), 2_400);
+        assert!(argument.starts_with("[ACP shortened 2685 characters."));
+        // The head is the provider's own text, still bounded; this turn fits in it whole.
+        assert!(turn.head.len() <= HEAD_LIMIT_BYTES && !turn.head_truncated);
+        assert!(turn.head.contains(&"a".repeat(2_685)));
+        let events = wait_for_log(&world, &out.run_id, "debate_long", |events| {
+            status_reason(events).is_some()
+        })
+        .await;
+        let (status, reason) = status_reason(&events).unwrap();
+        assert_eq!(status, RunStatus::Completed, "{reason:?}");
+        let (_, _, dir) = started(&events).remove(0);
+        assert!(dir.join("result.original.json").is_file());
+        quiesce(&actor.handle).await;
+        actor.stop().await;
     });
 }
 

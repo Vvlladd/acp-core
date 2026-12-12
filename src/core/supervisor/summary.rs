@@ -22,11 +22,22 @@ struct Candidate {
     record: SummaryRepair,
 }
 
-fn candidate(name: SchemaName, schema: &Value, value: &Value) -> io::Result<Option<Candidate>> {
-    if !matches!(name, SchemaName::BuildResult | SchemaName::VerifyReport) {
-        return Ok(None);
+/// The one top-level prose field a schema may have shortened, and that field's schema cap.
+/// Provider CLIs do not reliably enforce `maxLength`; without this a long but otherwise valid
+/// answer would be lost.
+fn repairable_field(name: SchemaName) -> Option<(&'static str, usize)> {
+    match name {
+        SchemaName::BuildResult | SchemaName::VerifyReport => Some(("summary", 4_000)),
+        SchemaName::DebateTurn => Some(("argument", 2_400)),
+        _ => None,
     }
-    let Some(summary) = value.get("summary").and_then(Value::as_str) else {
+}
+
+fn candidate(name: SchemaName, schema: &Value, value: &Value) -> io::Result<Option<Candidate>> {
+    let Some((field, cap)) = repairable_field(name) else {
+        return Ok(None);
+    };
+    let Some(text) = value.get(field).and_then(Value::as_str) else {
         return Ok(None);
     };
     let Ok(validator) = jsonschema::validator_for(schema) else {
@@ -36,16 +47,19 @@ fn candidate(name: SchemaName, schema: &Value, value: &Value) -> io::Result<Opti
     let Some(error) = errors.next() else {
         return Ok(None);
     };
-    if error.instance_path().as_str() != "/summary" || errors.next().is_some() {
+    if error.instance_path().as_str().strip_prefix('/') != Some(field) || errors.next().is_some() {
         return Ok(None);
     }
-    let ValidationErrorKind::MaxLength { limit: 4000 } = error.kind() else {
+    let ValidationErrorKind::MaxLength { limit } = error.kind() else {
         return Ok(None);
     };
+    if *limit != cap as u64 {
+        return Ok(None);
+    }
 
-    let chars = summary.chars().count();
+    let chars = text.chars().count();
     if chars > MAX_CHARS {
-        return Err(io::Error::other("summary exceeds the repair limit"));
+        return Err(io::Error::other(format!("{field} exceeds the repair limit")));
     }
     // The unchanged fields have already passed the closed, bounded role schema.
     let original = serde_json::to_vec(value)?;
@@ -54,10 +68,10 @@ fn candidate(name: SchemaName, schema: &Value, value: &Value) -> io::Result<Opti
     }
     let prefix = format!("[ACP shortened {chars} characters. Full result in {ORIGINAL}] ");
     let mut shortened = prefix;
-    shortened.extend(summary.chars().take(4_000 - shortened.chars().count() - 1));
+    shortened.extend(text.chars().take(cap - shortened.chars().count() - 1));
     shortened.push('…');
     let mut repaired = value.clone();
-    repaired["summary"] = Value::String(shortened);
+    repaired[field] = Value::String(shortened);
     if !validator.is_valid(&repaired) {
         return Ok(None);
     }
@@ -194,6 +208,38 @@ mod tests {
         bad["summaryRepair"] = json!({"originalChars": 4_800});
         assert!(check(&bad).unwrap().is_none());
         assert!(candidate(SchemaName::FreeText, &schema, &build(4_800))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_long_debate_argument_is_shortened_and_nothing_else_changes() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../schemas/debate-turn.json")).unwrap();
+        let turn = |length: usize| {
+            json!({"position": "One sentence.", "argument": "a".repeat(length),
+                   "concessions": ["a point"], "converged": false})
+        };
+        let check = |value: &Value| candidate(SchemaName::DebateTurn, &schema, value);
+        assert!(check(&turn(2_400)).unwrap().is_none());
+        // The live failure: Opus returned a 2 685-character argument.
+        let fixed = check(&turn(2_685)).unwrap().unwrap();
+        assert_eq!(fixed.record.original_chars, 2_685);
+        let argument = fixed.value["argument"].as_str().unwrap();
+        assert_eq!(argument.chars().count(), 2_400);
+        assert!(argument.starts_with("[ACP shortened 2685 characters."));
+        for key in ["position", "concessions", "converged"] {
+            assert_eq!(fixed.value[key], turn(2_685)[key]);
+        }
+        // A second violation is never repaired: only a long argument is a formatting error.
+        let mut bad = turn(2_685);
+        bad["position"] = json!("p".repeat(301));
+        assert!(check(&bad).unwrap().is_none());
+        // A long debate `position` or a long review is still an ordinary invalid result.
+        let mut long_position = turn(10);
+        long_position["position"] = json!("p".repeat(301));
+        assert!(check(&long_position).unwrap().is_none());
+        assert!(candidate(SchemaName::ReviewVerdict, &schema, &turn(2_685))
             .unwrap()
             .is_none());
     }

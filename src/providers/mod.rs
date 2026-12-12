@@ -296,6 +296,16 @@ pub fn base_env() -> BTreeMap<String, String> {
     env
 }
 
+/// Whether a `provider_model_unavailable` from this provider describes the account and model, so
+/// later work on the same assignment waits until a person restores access.
+///
+/// A local builder's refusal describes one brief: the launcher routed it back to the lead or
+/// cannot take its files. The next task may suit the same model, so the refusal is not recorded
+/// as an admission and does not block later runs (`docs/design-local-workers.md`).
+pub fn refusal_describes_account(provider: ProviderName) -> bool {
+    !matches!(provider, ProviderName::Local)
+}
+
 /// Whether this provider can confine a **writing** worker to its own worktree.
 ///
 /// This is the one place that knowledge lives. Claude's plan is the mandatory

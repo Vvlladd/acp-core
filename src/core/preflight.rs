@@ -38,16 +38,17 @@ pub(super) type AdmissionHistory = HashMap<Assignment, Admission>;
 /// the recorded builder. Cross-run replay order is unrelated to finish order.
 pub(super) fn record_outcome(state: &mut State, id: AttemptId) {
     let attempt = &state.attempts[&id];
-    let refused = attempt
-        .error
-        .as_ref()
-        .is_some_and(|e| e.code == ErrorCode::ProviderModelUnavailable);
-    if !refused && attempt.status != AttemptStatus::Succeeded {
-        return;
-    }
     let Some(agent) = state.agents.get(&attempt.agent_id) else {
         return;
     };
+    let refused = attempt
+        .error
+        .as_ref()
+        .is_some_and(|e| e.code == ErrorCode::ProviderModelUnavailable)
+        && crate::providers::refusal_describes_account(agent.provider);
+    if !refused && attempt.status != AttemptStatus::Succeeded {
+        return;
+    }
     let Some(assignment) = state
         .runs
         .get(&attempt.run_id)

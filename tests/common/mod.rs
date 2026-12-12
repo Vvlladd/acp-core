@@ -169,8 +169,8 @@ static FAKE_CLIS: Once = Once::new();
 /// Shared for tests that only read the process environment, exclusive for the ones that rewrite it.
 pub static ENV_GUARD: RwLock<()> = RwLock::new(());
 
-/// Puts wrapper `claude`/`codex` scripts on the front of this process's `PATH`, once per test
-/// binary.
+/// Puts wrapper `claude`/`codex` scripts and a fake `local-models` on the front of this process's
+/// `PATH`, once per test binary.
 ///
 /// For the whole binary rather than per test, and that is the safety property that matters: with
 /// the wrappers in front, a machine that happens to have a real `claude` or `codex` installed still
@@ -191,6 +191,10 @@ pub fn install_fake_clis() {
             env!("CARGO_BIN_EXE_fake-codex"),
             CODEX_EXTRA,
         );
+        // The fake LocalModels launcher, so a local builder never reaches a real one in
+        // `~/.local/bin`. It reads `.acp-fake-local.json` above the worktree.
+        symlink(env!("CARGO_BIN_EXE_fake-local-models"), dir.path().join("local-models"))
+            .expect("symlink the fake local-models launcher");
 
         let original = env::var_os("PATH").unwrap_or_default();
         let mut dirs = vec![dir.keep()];

@@ -240,6 +240,12 @@ fn readiness(launcher: &Path, worktree: &Path) -> Result<(), Readiness> {
     let output = launch_status(launcher, worktree).map_err(Readiness::Unavailable)?;
     let status = json_object(&output.stdout)
         .ok_or_else(|| Readiness::Unavailable(format!("local-models status gave no report: {}", stderr_line(&output))))?;
+    read_status(&status)
+}
+
+/// The launcher's version-1 status report (`scripts/host_status.py` in LocalModels): ready, busy
+/// or a shape this build does not read.
+fn read_status(status: &Value) -> Result<(), Readiness> {
     if status.get("version").and_then(Value::as_u64) != Some(1) {
         return Err(Readiness::Unavailable("local-models status reports a version this acp does not read".to_string()));
     }
@@ -511,6 +517,30 @@ fn clip(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys of LocalModels' `scripts/host_status.py` report, with its real nesting.
+    fn report(gpu_busy: bool, proposal_busy: bool) -> Value {
+        json!({
+            "version": 1, "checkout": "/Users/me/LocalModels",
+            "launcher": "/Users/me/LocalModels/scripts/local_models.py",
+            "skill": "/Users/me/LocalModels/skills/use-local-models/SKILL.md",
+            "transport": "/Users/me/LocalModels/lmstudio_http.py", "daemon_built": true,
+            "server": {"url": "http://127.0.0.1:1234", "reachable": false}, "models": [],
+            "ocr_installed": false, "specialist_installed": true,
+            "gpu": {"gpu_busy": gpu_busy, "proposal_busy": proposal_busy, "waiting": false}
+        })
+    }
+
+    #[test]
+    fn the_launchers_status_report_is_read_as_ready_or_busy() {
+        assert!(read_status(&report(false, false)).is_ok());
+        assert!(matches!(read_status(&report(true, false)), Err(Readiness::Busy(_))));
+        assert!(matches!(read_status(&report(false, true)), Err(Readiness::Busy(_))));
+        let mut newer = report(false, false);
+        newer["version"] = json!(2);
+        assert!(matches!(read_status(&newer), Err(Readiness::Unavailable(_))));
+        assert!(matches!(read_status(&json!({"gpu": {}})), Err(Readiness::Unavailable(_))));
+    }
 
     fn files(list: &[&str]) -> Vec<String> {
         list.iter().map(|f| (*f).to_string()).collect()

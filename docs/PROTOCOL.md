@@ -326,12 +326,16 @@ in the worktree and executes nothing:
 | Outcome | Attempt | Run |
 |---|---|---|
 | Applied | `succeeded`, with a `build-result` naming the files and the launcher's job id | Verify, review and the integration gate, as for any builder |
-| Declined: unsupported task, route `lead`, launcher missing, unknown status version | `spawn_failed`, `provider_model_unavailable` | Blocked without a strike or a replacement |
+| Declined: unsupported task, route `lead`, launcher missing, unknown status version | `spawn_failed`, `provider_model_unavailable` | Blocked without a strike or a replacement. Unlike a Claude or Codex refusal, it is not recorded against the assignment, so the next local task is still accepted and preflight does not report `recheck_prior_model_refusal` |
 | GPU or proposal lock busy | `spawn_failed`, `provider_usage_limit` | Blocked without a strike or a replacement |
 | No proposal, a refused patch, or `git apply` refusal | `failed`, `provider_error` | Handled as any failed builder attempt |
 
 When the verifier or reviewer sends the builder back, the resumed attempt keeps its session id,
 quotes the findings into the brief as data and passes the same `--task-id`.
+
+A cancel or timeout signals the worker's process group, which includes the launcher, so the
+launcher's proposal lock is released. A model server that the launcher started in its own session
+may still finish the request.
 
 A local attempt reports no token usage and costs nothing in the run's spend. `agent.created`
 records provider `local`. Offline evidence is never attached to a local builder. `acp doctor`

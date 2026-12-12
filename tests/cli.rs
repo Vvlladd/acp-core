@@ -3711,6 +3711,24 @@ fn chosen_worker_pass() {
         builder["assignment"],
         json!({ "provider": "codex", "model": "gpt-6-astra", "effort": "low" })
     );
+    // A local builder: the daemon finds the fake `local-models` on its own `PATH`.
+    let local = call(&["team", "preflight", "--provider", "local", "--model", "auto"]);
+    local.ok("preflight of a local builder");
+    let local: Value = serde_json::from_str(&local.stdout).expect("preflight JSON");
+    let row = local["workers"]
+        .as_array()
+        .expect("workers")
+        .iter()
+        .find(|worker| worker["role"] == json!("builder"))
+        .expect("the builder row")
+        .clone();
+    assert_eq!(row["assignment"], json!({ "provider": "local", "model": "auto" }), "{local}");
+    assert_eq!(row["executableAvailable"], json!(true), "{local}");
+    assert_eq!(local["blocked"], json!(false), "{local}");
+    let effort = call(&[
+        "team", "preflight", "--provider", "local", "--model", "auto", "--effort", "low",
+    ]);
+    assert_eq!(effort.code, Some(1), "{}", effort.stdout);
     let refused = call(&[
         "team", "preflight", "--provider", "codex", "--model", "sonnet",
     ]);

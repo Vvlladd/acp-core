@@ -206,13 +206,19 @@ records the choice. With `local` as a new provider value, nothing else is needed
   launcher, and a resume that keeps its session id and quotes the follow-up.
 - `tests/loop_local.rs`: a local builder's diff reaches the worktree, then the fake verifier and
   reviewer run and the integration gate waits. A declined brief blocks the run with one
-  `spawn_failed` attempt and no replacement. An effort or a non-local model is refused. The
-  history reopens with the `local` agent.
+  `spawn_failed` attempt and no replacement. The next local task is still accepted, and a paid
+  run under the same task id builds to its gate. A failed review resumes the local builder with
+  its session id, a follow-up file and the same `--task-id`, and the second brief quotes the
+  findings. An effort or a non-local model is refused. The history reopens with the `local`
+  agent.
+- `tests/cli.rs`: `team preflight --provider local --model auto` finds the fake launcher on the
+  daemon's `PATH` and is not blocked. An effort is refused. Every test binary puts the fake
+  `local-models` first on `PATH`, so no test can reach a real launcher.
 - Unit tests: the chokepoint takes only the exact fresh and resume argv, patch confinement, hunk
   counting and the brief.
 - `tests/team.rs`: `local` is refused for the reviewer and the lead, and with an effort.
-- Not covered: a loop-level repair through the verifier, a missing session line in the loop, and
-  an older build refusing the history. That last needs an older binary.
+- Not covered: a missing session line in the loop, a slow launcher killed by the attempt
+  timeout, and an older build refusing the history. That last needs an older binary.
 
 No test starts a model. A live check needs the person's explicit go-ahead and a free GPU.
 
@@ -255,3 +261,7 @@ These are for that framework's maintainers. This design does not edit that repos
   its models, as it does for the debater. A host chooses `local` per run.
 - Offline evidence is refused for a local builder.
 - The worker passes no `--client`, because the launcher accepts only `codex` and `claude`.
+- A local decline is not recorded as an admission refusal. A Claude or Codex
+  `provider_model_unavailable` blocks later runs on the same assignment until a person acts. A
+  local one describes one brief, so it would otherwise switch the local builder off after the
+  first task the launcher routes to the lead.

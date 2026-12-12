@@ -17,6 +17,7 @@
     "docs/RELEASING.md",
     "docs/design-claude-effort.md",
     "docs/design-debate.md",
+    "docs/design-local-workers.md",
     "docs/design-offline-evidence.md",
     "docs/design-per-run-workers.md",
     "docs/distribution/upstream-licenses/jsonschema-LICENSE",

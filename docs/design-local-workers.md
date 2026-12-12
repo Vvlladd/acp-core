@@ -64,27 +64,37 @@ One new value in the closed provider list, usable only by the **builder** role.
 
 | Item | Rule |
 |---|---|
-| Catalog | `providers.local.models` in `roles/roles.json`: `auto` and the launcher's route names (`plain_qwen`, `swift_qwen`, `inkling`, `inkling_dflash2`). `auto` sends the brief without `model` and lets the launcher pick |
+| Catalog | `providers.local.models` in `roles/roles.json`: `auto` and the model ids a launcher brief accepts (`qwen3.8-27b`, `swift-qwen3.8-27b`, `inkling-2-mini`, `inkling-2-mini-dflash2`). `auto` sends the brief without `model` and lets the launcher pick |
 | Roles | Only `builder.models` lists them. `team.set`, `delegate{assignment}` and preflight refuse `local` for any other role with the existing `model_not_allowed_for_role` |
 | Efforts | None. A local assignment with an effort is refused with `effort_unsupported` |
 | Program | The resolved `acp` binary itself, with the hidden subcommand `local-worker`. Never a command from `PATH` or from the task |
+| Launcher | Preflight resolves `local-models` once to an absolute path and passes it as `--launcher`. The chokepoint requires a regular executable file outside the repository and every worktree |
 | Rates | No entry. Spend is recorded as zero, and `agent.created.provider == "local"` is what marks a local attempt, not a missing rate |
 
 ### What `acp local-worker` does
 
-1. Reads the task that the supervisor wrote to the attempt directory. It needs one or two
+1. Prints one session line with an ACP-minted id before anything else. Without it the supervisor
+   classes the attempt as `no_session`. Then it reads `local-models status` and declines when
+   `version` is not 1 or `gpu.gpu_busy` or `gpu.proposal_busy` is true. Then it reads the task
+   that the supervisor wrote to the attempt directory. It needs one or two
    `files`, each ending in `.py`, `.rs` or `.swift`. Otherwise it declines (step 6).
 2. Builds the launcher brief: `{"kind":"code","paths":files,"prompt":title and description,
    "acceptance":numbered acceptance}`, plus `model` when the assignment is not `auto`. It sends
    no `check`, because the launcher runs that command with the person's rights and no sandbox.
    ACP's sandboxed verifier runs the checks instead.
-3. Runs `local-models route` with the brief first. That command loads no model. `route: lead`
-   declines.
-4. Runs `local-models run --workspace <worktree> --task-id <acp task key>` with the brief on stdin,
-   under the attempt's timeout and cancellation.
-5. Reads the receipt as untrusted data. It requires `result.paths` to be a subset of the task's
-   files, and it refuses a `result.patch` that names any other path, an absolute path, `..`, a
-   symlink or a mode change. It applies the diff with
+3. Runs `local-models route --workspace <worktree>` with the brief first. `route: lead`
+   declines. `route` loads no model, but for a coding brief it starts or reuses a LocalModels
+   workspace daemon, as `run` does. Its state lives under
+   `~/.local/state/localmodels/workspaces/`, outside the worktree, so the builder's diff stays
+   clean. Nothing stops that daemon afterwards (see [requests](#requests-to-localmodels)).
+4. Runs `local-models run --workspace <worktree> --task-id <task.id>` with the brief on stdin,
+   under the attempt's timeout and cancellation. `task.id` is the key the plugin helper already
+   passes as `--task-id`. It fits the 1–64 `[A-Za-z0-9._-]` form that LocalModels ADR-0105
+   carries between tools, so `local-models budget task <task.id>` finds every try.
+5. Reads the receipt as untrusted data. It requires the receipt's changed paths to be a subset
+   of the task's files, and it refuses a patch that names any other path, an absolute path, `..`,
+   a symlink or a mode change. The patch and its paths sit in `result.patch` and `result.paths`
+   on the daemon route. Their place on the private-server routes is still to be confirmed. It applies the diff with
    `git apply --check`, then `git apply`, in the worktree. ACP's existing denylist and
    no-commit checks still run at finalization.
 6. Writes one `build-result` document. `summary` names the launcher's route, job id and
@@ -92,18 +102,20 @@ One new value in the closed provider list, usable only by the **builder** role.
 
 | Launcher outcome | ACP error | Effect, using rules that exist today |
 |---|---|---|
-| `route: lead`, unsupported file, more than two files | `provider_model_unavailable` | Run blocks without a strike, no replacement. The host may fall back |
-| Exit 75 `gpu_busy`, or the model server cannot start | `provider_usage_limit` | Same as above |
+| `route: lead`, unsupported file, more than two files, unknown status `version` | `provider_model_unavailable` | Run blocks without a strike, no replacement. The host may fall back |
+| `status` reports the GPU or the proposal lock busy, or the model server cannot start | `provider_usage_limit` | Same as above |
+| The lock is taken after the status check | None | A coding `run` waits on the host's proposal lock rather than exiting. The attempt timeout bounds the wait and ends it as `timeout`, a strike |
 | No proposal, invalid diff, or a diff outside the files | `provider_error` | Ordinary failed attempt, counted as a strike |
 | Proposal applied | `succeeded` | Verify, review and gate as today |
 
 ### Repairs and resumes
 
-A local attempt has no provider session. The worker records the first launcher job id as its
-session id. A follow-up or a repair round starts a fresh `local-worker` with the earlier
-attempt's verifier or reviewer findings appended to the prompt as quoted data, and with
-`--task-id` set to that first job id. This is the launcher's own retry contract, and the
-launcher records every try under one task. Strike and lineage limits apply unchanged, so
+A local attempt has no provider session, so the worker's first line names an ACP-minted session
+id. With that id recorded, the supervisor's existing resume path calls the adapter's
+`build_resume`. For `local` that is the same `local-worker` argv plus a file holding the
+follow-up: the earlier attempt's verifier or reviewer findings, quoted as data. The launcher runs
+the brief afresh with that text appended and the same `--task-id <task.id>`, so its ledger groups
+every try. Strike and lineage limits apply unchanged, so
 `strikesBeforeReplacement` stops a local lineage the same way it stops a paid one.
 
 ### What confines a local builder
@@ -129,9 +141,11 @@ running exactly the assignment that it is given.
 | Step | Behavior |
 |---|---|
 | Opt in | `acp_flow.py default-model --local-first on --fallback-provider P --fallback-model M` writes the policy into the existing `flow-defaults.json`. Only that explicit command writes it |
-| Choose | `acp_flow.py delegate` with the policy on, `local-models` installed, and one or two supported files: run `local-models route` (no model load). A local route delegates with `--provider local`. Anything else uses the person's normal builder |
+| Choose | `acp_flow.py delegate` with the policy on, `local-models` installed, and one or two supported files: read `local-models status` and skip local when the GPU or proposal lock is busy. Otherwise run `local-models route`, which loads no model. A local route delegates with `--provider local`. Anything else uses the person's normal builder |
 | Report | Every reply says that the saved local-first policy chose the builder, and names the fallback |
 | Fall back | On `provider_model_unavailable`, `provider_usage_limit` or a run that ends failed with its strikes spent, start one new run with the named fallback assignment. Reuse the task id, so both tools' ledgers join under one key (LocalModels ADR-0105) |
+| The local run after a fallback | It stays blocked or failed, with its worktree preserved. The helper cannot cancel or clean up a run. The reply names the run, and a person closes it with the usual cleanup |
+| Command surface | The helper's `ALLOWED` list and `check_package.py` gain exactly `local-models status`, `route`, `budget record` and `budget task`. They do not gain `run`. A model starts only inside an ACP local attempt |
 | No fallback named | Stop with `needs_human` and the typed reason. Never pick a paid model the person did not name |
 | Record | When the run is integrated, record the job as accepted with `local-models budget record`. When the gate is denied or the run fails, record it as rejected. A person still decides the gate |
 
@@ -183,8 +197,10 @@ records the choice. With `local` as a new provider value, nothing else is needed
   `ACP_FAKE_*` variables: route lead, gpu busy, no proposal, a good diff, a diff outside the
   files, `..`, a symlink and a mode change.
 - `tests/loop_local.rs`: a local builder's diff reaches the worktree, then the fake verifier and
-  reviewer run, and the gate is pending. Each typed failure has its strike and block behavior.
-  A repair passes the first job id. The argv shape is asserted at the chokepoint.
+  reviewer run, and the gate is pending. Each typed failure has its strike and block behavior,
+  including a busy status that declines without starting the launcher.
+  A repair resumes with the same session id and `task.id`. A missing session line is `no_session`.
+  The argv shape, including `--launcher`, is asserted at the chokepoint.
 - `tests/team.rs`: `local` is refused for every role except the builder, and an effort on a local
   assignment is refused.
 - History replay with a `local` agent. An older-build fixture refuses it.
@@ -201,6 +217,11 @@ These are for that framework's maintainers. This design does not edit that repos
 2. Add a `receipt_version` to `run` receipts, so ACP can refuse a shape it does not know.
 3. Confirm that `--workspace` pointing at a Git worktree resolves the named files against that
    worktree and not the main checkout.
+4. A way to stop, or not start, the workspace daemon that `route` and `run` start for each
+   workspace. Every ACP local attempt has its own worktree, so each one leaves a daemon behind
+   today.
+5. Name the receipt fields that hold the patch and its paths on the private-server routes (plain
+   Qwen and Inkling), the same as on the daemon route.
 
 ## Open questions for the owner
 

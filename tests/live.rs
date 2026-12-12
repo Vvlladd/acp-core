@@ -322,6 +322,7 @@ async fn codex_pong_pair(codex_home: Option<&Path>) -> (Capture, Capture) {
         // and rejects reasoning effort `minimal` alongside them (400 invalid_request_error), so
         // `minimal` is no longer advertised anywhere (roles.json, the app fallback).
         effort: Some(Effort::Low),
+        task: None,
     };
     assert!(adapter.preflight(&fresh_req).is_none(), "Codex preflight");
     let fresh_plan = adapter.build_fresh(&fresh_req);
@@ -1127,6 +1128,7 @@ fn live_claude_pong_and_resume() {
             }),
             session_id: None,
             effort: None,
+            task: None,
         };
         assert!(adapter.preflight(&fresh_req).is_none(), "Claude preflight");
         let fresh = run_checked(
@@ -1205,6 +1207,7 @@ fn live_sandbox_regression() {
             }),
             session_id: None,
             effort: None,
+            task: None,
         };
         let captured = run_checked(
             &adapter,

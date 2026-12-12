@@ -445,6 +445,15 @@ fn check_assignment(
         return;
     };
 
+    // The local worker writes a builder's patch and nothing else; no other role, the lead
+    // included, may name it, whatever a role's own model list says.
+    if assignment.provider == ProviderName::Local && role_key != "builder" {
+        issues.push(issue(
+            TeamIssueCode::ModelNotAllowedForRole,
+            format!("role `{role_key}` may not use provider `local`; it serves only the builder"),
+        ));
+    }
+
     if !contains(&provider.models, &assignment.model) {
         issues.push(issue(
             TeamIssueCode::ModelNotInProvider,
@@ -742,7 +751,7 @@ pub fn roles_list(cfg: &RolesConfig, available: &BTreeMap<ProviderName, bool>) -
         .map(|(role, spec)| RolesListRole {
             name: role_key(*role).to_owned(),
             provider: spec.provider,
-            models: spec.models.clone(),
+            models: setup_models(cfg, &spec.models),
             default_model: spec.default_model.clone(),
             writes: spec.writes,
             description: spec.description.clone(),
@@ -753,6 +762,9 @@ pub fn roles_list(cfg: &RolesConfig, available: &BTreeMap<ProviderName, bool>) -
     let providers = cfg
         .providers
         .iter()
+        // `local` is chosen per run by the host (design-local-workers.md), not in team setup, so
+        // the setup catalog every existing client decodes keeps its two providers.
+        .filter(|(name, _)| **name != ProviderName::Local)
         .map(|(name, spec)| {
             (
                 *name,
@@ -771,6 +783,16 @@ pub fn roles_list(cfg: &RolesConfig, available: &BTreeMap<ProviderName, bool>) -
         default_model: spec.default_model.clone(), writes: false, description: spec.description.clone(),
     });
     RolesListResult { human_setup_version: 2, lead, roles, providers }
+}
+
+/// A role's models as the setup catalog shows them: without the `local` provider's ids.
+fn setup_models(cfg: &RolesConfig, models: &[String]) -> Vec<String> {
+    let local = cfg.providers.get(&ProviderName::Local);
+    models
+        .iter()
+        .filter(|model| local.is_none_or(|local| !contains(&local.models, model)))
+        .cloned()
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -993,6 +1015,7 @@ pub(crate) fn provider_str(provider: ProviderName) -> &'static str {
     match provider {
         ProviderName::Claude => "claude",
         ProviderName::Codex => "codex",
+        ProviderName::Local => "local",
     }
 }
 

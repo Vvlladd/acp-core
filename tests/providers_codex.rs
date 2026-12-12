@@ -142,6 +142,7 @@ fn request<'a>(
         sandbox: None,
         session_id,
         effort: None,
+        task: None,
     }
 }
 

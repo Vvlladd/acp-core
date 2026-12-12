@@ -234,6 +234,20 @@ pub enum Cmd {
     },
     /// Check the environment this control plane needs: CLIs, config, state dir, socket, lock.
     Doctor,
+    /// Run one local-model builder attempt. Started only by the daemon's checked spawn plan.
+    #[command(hide = true)]
+    LocalWorker {
+        #[arg(long)]
+        worktree: PathBuf,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        task: PathBuf,
+        #[arg(long, requires = "follow_up")]
+        session: Option<String>,
+        #[arg(long, requires = "session")]
+        follow_up: Option<PathBuf>,
+    },
     /// Delegate one task to a worker role through the running daemon (socket `delegate`).
     Delegate {
         /// The role to spawn. A free string on purpose: the daemon's door is the one authority
@@ -578,6 +592,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
         } => serve(repo, no_mcp, managed).await,
         Cmd::Serve { stop: true, .. } => stop_serve(repo).await,
         Cmd::McpProxy => mcp_proxy(repo).await,
+        Cmd::LocalWorker { worktree, model, task, session, follow_up } => {
+            let args = agent_control_plane::providers::local::worker::WorkerArgs { worktree, model, task, session, follow_up };
+            // Blocking by design: one launcher call at a time, bounded by the attempt's timeout.
+            Ok(tokio::task::spawn_blocking(move || agent_control_plane::providers::local::worker::run(&args)).await?)
+        }
         Cmd::Status {
             run_id,
             follow,
@@ -3053,6 +3072,7 @@ async fn doctor(repo: Option<&Path>) -> anyhow::Result<i32> {
     for provider in [ProviderName::Claude, ProviderName::Codex] {
         checks.push(check_provider(provider).await);
     }
+    checks.push(check_local_launcher());
 
     match load_roles(roles_file().as_deref()) {
         Ok(cfg) => {
@@ -3216,12 +3236,36 @@ fn check_lock(lock: &Path) -> Check {
     }
 }
 
+/// The LocalModels launcher a `local` builder asks for proposals. Optional: without it every other
+/// provider works and a local assignment is refused at preflight. The line also says how a local
+/// builder is confined, because it is not a kernel sandbox.
+fn check_local_launcher() -> Check {
+    use agent_control_plane::providers::local::LAUNCHER;
+    match find_on_path(LAUNCHER) {
+        Some(path) => Check::new(
+            Level::Ok,
+            "local",
+            format!(
+                "{} — a local builder runs `acp local-worker`, which applies the launcher's patch \
+                 only to the task's named files; it is confined by that check, not a kernel sandbox",
+                path.display()
+            ),
+        ),
+        None => Check::new(
+            Level::Ok,
+            "local",
+            format!("{LAUNCHER} not found on PATH; the optional local builder is unavailable"),
+        ),
+    }
+}
+
 /// The provider CLI a role of this provider is spawned with. Its name on `PATH` is its wire name,
 /// which is where this takes it from rather than spelling it a second time.
 async fn check_provider(provider: ProviderName) -> Check {
     let name: &'static str = match provider {
         ProviderName::Claude => "claude",
         ProviderName::Codex => "codex",
+        ProviderName::Local => agent_control_plane::providers::local::LAUNCHER,
     };
     let Some(bin) = find_on_path(name) else {
         return Check::new(
@@ -3314,10 +3358,12 @@ fn check_roles(cfg: &RolesConfig) -> Check {
 /// is the difference between a budget that binds and one that silently does not, so it is said out
 /// loud rather than discovered in a run that never hits its cap.
 fn check_rates(cfg: &RolesConfig) -> Check {
+    // Local models cost no provider money; `agent.created.provider == local` marks them.
     let mut unpriced: Vec<String> = cfg
         .providers
-        .values()
-        .flat_map(|provider| provider.models.iter())
+        .iter()
+        .filter(|(name, _)| **name != ProviderName::Local)
+        .flat_map(|(_, provider)| provider.models.iter())
         .filter(|model| !cfg.rates.contains_key(*model))
         .cloned()
         .collect();

@@ -1317,7 +1317,7 @@ fn the_delegate_schema_advertises_the_optional_per_run_assignment() {
         assert_eq!(assignment["required"], json!(["provider", "model"]));
         assert_eq!(
             schema["$defs"]["ProviderName"]["enum"],
-            json!(["claude", "codex"]),
+            json!(["claude", "codex", "local"]),
             "the provider is a closed enum, never a free string"
         );
         assert!(schema["properties"].get("model").is_none());

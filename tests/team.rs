@@ -400,6 +400,39 @@ fn a_codex_builder_team_is_accepted_since_c1() {
     assert!(team.ignored_roles.is_empty());
 }
 
+/// `local` serves the builder only: a team that names it for the reviewer or the lead, or with an
+/// effort, is refused, and a local builder alone validates (design-local-workers.md).
+#[test]
+fn the_local_provider_is_the_builders_alone() {
+    let builder = validate_team(
+        &cfg(),
+        &team_of(json!({
+            "version": 1,
+            "name": "local builder",
+            "roles": { "builder": { "provider": "local", "model": "qwen3.8-27b" } }
+        })),
+    );
+    assert!(builder.is_ok(), "{builder:?}");
+
+    let codes = |team: Value| -> Vec<String> {
+        validate_team(&cfg(), &team_of(team))
+            .expect_err("refused")
+            .iter()
+            .map(|issue| issue.code.to_string())
+            .collect()
+    };
+    assert!(codes(json!({"version": 1, "name": "x",
+        "roles": {"reviewer": {"provider": "local", "model": "auto"}}}))
+        .contains(&"model_not_allowed_for_role".to_string()));
+    assert!(codes(json!({"version": 1, "name": "x", "lead": {"provider": "local", "model": "auto"},
+        "roles": {}}))
+        .contains(&"model_not_allowed_for_role".to_string()));
+    assert!(codes(json!({"version": 1, "name": "x",
+        "roles": {"builder": {"provider": "local", "model": "auto", "effort": "high"}}}))
+        .iter()
+        .any(|code| code.starts_with("effort_")));
+}
+
 /// With no team, and for a role a team does not name, the spawn is the role's own defaults.
 #[test]
 fn resolve_assignment_falls_back_to_the_role_defaults() {
@@ -523,7 +556,10 @@ fn roles_list_keeps_the_legacy_worker_catalog_and_adds_a_separate_lead() {
         assert_eq!(role["provider"], same["provider"], "`{name}` provider");
         let role_name = serde_json::from_value::<RoleName>(role["name"].clone()).unwrap();
         let spec = agent_control_plane::roles::loader::role_spec(&cfg, role_name).unwrap();
-        assert_eq!(role["models"], json!(spec.models), "`{name}` models");
+        // The setup catalog leaves out the local provider's models: a host picks `local` per run.
+        let local = &cfg.providers[&ProviderName::Local].models;
+        let setup: Vec<&String> = spec.models.iter().filter(|m| !local.contains(m)).collect();
+        assert_eq!(role["models"], json!(setup), "`{name}` models");
         assert!(
             role["description"].is_string(),
             "the app's picker shows a description for every role"

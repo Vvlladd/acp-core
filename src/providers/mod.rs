@@ -9,6 +9,7 @@
 
 pub mod claude;
 pub mod codex;
+pub mod local;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -17,7 +18,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::core::team::Effort;
-use crate::core::types::{AttemptError, ErrorCode, ProviderName, RoleSpec, RunId, TokenUsage};
+use crate::core::types::{
+    AttemptError, ErrorCode, ProviderName, RoleSpec, RunId, Task, TokenUsage,
+};
 
 // ---------------------------------------------------------------------------
 // Spawn description
@@ -81,6 +84,10 @@ pub struct SpawnRequest<'a> {
     /// Claude spends it as the checked `--effort <level>` on fresh **and** resume, because the CLI
     /// flag does not persist across `--resume`; the caller passes the recorded effort for both.
     pub effort: Option<Effort>,
+    /// The run's task, for an adapter that needs its structured fields rather than prompt text.
+    /// Only the local builder reads it: the launcher takes named files and acceptance criteria,
+    /// and parsing them back out of a composed prompt would trust text the task author controls.
+    pub task: Option<&'a Task>,
 }
 
 // ---------------------------------------------------------------------------
@@ -302,11 +309,18 @@ pub fn base_env() -> BTreeMap<String, String> {
 /// `--ignore-user-config`. This is deliberately NOT parity with Claude's `allowWrite ==
 /// [worktree]`; the verdict table is version-pinned (`SANDBOX_VERIFIED_VERSION`) and `doctor`
 /// warns on drift.
+///
+/// `local` is confined differently and says so: no model process ever runs in the worktree. The
+/// launcher returns a patch, and ACP's own `local-worker` applies it with `git apply` after
+/// refusing every path outside the task's named files. The chokepoint asserts that exact argv
+/// (`check_local_shape`). This is a write boundary made by construction, not a kernel sandbox, and
+/// `doctor` reports the difference.
 #[must_use]
 pub const fn sandboxes_writes(provider: ProviderName) -> bool {
     match provider {
         ProviderName::Claude => true,
         ProviderName::Codex => true,
+        ProviderName::Local => true,
     }
 }
 

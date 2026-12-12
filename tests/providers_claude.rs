@@ -156,6 +156,7 @@ impl Fixture {
             }),
             session_id: None,
             effort: None,
+            task: None,
         }
     }
 

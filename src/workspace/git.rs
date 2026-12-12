@@ -3977,6 +3977,30 @@ fn git_command(op: &'static str, cwd: &Path) -> Result<Command, GitError> {
     Ok(command)
 }
 
+/// A blocking `git` command in `cwd` under the same rules as [`git_command`]: the resolved
+/// absolute program, a cleared environment with only the sanitized `PATH` and the inherited
+/// identity keys, literal pathspecs and no system config. For a one-shot process such as
+/// `acp local-worker`, which has no async runtime work to share. The caller bounds the wait.
+///
+/// # Errors
+/// When no `git` resolves on an absolute `PATH` entry.
+pub fn sync_git_command(cwd: &Path) -> std::io::Result<std::process::Command> {
+    let (program, path_env) = git_program()?;
+    let mut command = std::process::Command::new(&program);
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", &path_env)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    for key in INHERITED_GIT_ENV_KEYS {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    Ok(command)
+}
+
 /// Run one git invocation in `cwd`, bounded by [`git_op_timeout`], and hand back what it exited
 /// with — **including a failure**.
 ///

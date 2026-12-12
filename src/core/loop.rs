@@ -55,6 +55,7 @@ use crate::core::{
 };
 use crate::providers::claude::ClaudeAdapter;
 use crate::providers::codex::CodexAdapter;
+use crate::providers::local::LocalAdapter;
 use crate::providers::{ProviderAdapter, SandboxSpec, SpawnRequest};
 use crate::roles::loader;
 use crate::workspace::git::GitError;
@@ -3322,10 +3323,10 @@ impl Core {
         // writer of its sandbox. A verifier is sandboxed into the builder's worktree without
         // owning it; `s.writes` keeps driving worktree/finalize semantics unchanged.
         let sandboxed = crate::core::types::requires_sandbox(s.role, s.writes);
-        let carries_evidence = self
-            .registry
-            .run(&s.run)
-            .is_some_and(|run| run.task.evidence.is_some());
+        let run_task = self.registry.run(&s.run).map(|run| run.task.clone());
+        let carries_evidence = run_task
+            .as_ref()
+            .is_some_and(|task| task.evidence.is_some());
         if carries_evidence {
             check_evidence_route(s.provider, sandboxed)?;
         }
@@ -3350,6 +3351,7 @@ impl Core {
             // The recorded effort, on fresh and resume alike: codex's resume argv carries no
             // `model_reasoning_effort` at all, while claude repeats its non-persistent `--effort`.
             effort: s.effort,
+            task: run_task.as_ref(),
         };
 
         let worktree_lock = self.supervisor.worktree_lock(&s.worktree);
@@ -6135,6 +6137,7 @@ fn adapter_for(provider: ProviderName) -> Arc<dyn ProviderAdapter> {
     match provider {
         ProviderName::Claude => Arc::new(ClaudeAdapter),
         ProviderName::Codex => Arc::new(CodexAdapter),
+        ProviderName::Local => Arc::new(LocalAdapter),
     }
 }
 
@@ -6218,6 +6221,7 @@ fn provider_key(provider: ProviderName) -> &'static str {
     match provider {
         ProviderName::Claude => "claude",
         ProviderName::Codex => "codex",
+        ProviderName::Local => "local",
     }
 }
 

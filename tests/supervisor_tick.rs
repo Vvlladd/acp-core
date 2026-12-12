@@ -192,6 +192,7 @@ impl Fixture {
             }),
             session_id: None,
             effort: None,
+            task: None,
         };
         let mut plan = ClaudeAdapter.build_fresh(&req);
         plan.env

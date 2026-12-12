@@ -200,6 +200,9 @@ wire_bool!(False, false);
 pub enum ProviderName {
     Claude,
     Codex,
+    // A LocalModels proposal applied by ACP's own `local-worker`; builder only. A `//` comment,
+    // not a doc comment, so the generated schema keeps a plain string `enum`.
+    Local,
 }
 
 /// The roles the control plane knows. `Lead` is the caller (or, since A5, a spawned

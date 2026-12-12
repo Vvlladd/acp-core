@@ -93,7 +93,8 @@
       "description": "Which provider CLI backs a role. Closed set — an unknown value fails to deserialize.",
       "enum": [
         "claude",
-        "codex"
+        "codex",
+        "local"
       ],
       "type": "string"
     },

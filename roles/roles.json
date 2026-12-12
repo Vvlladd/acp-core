@@ -61,6 +61,16 @@
         "xhigh",
         "max"
       ]
+    },
+    "local": {
+      "models": [
+        "auto",
+        "qwen3.8-27b",
+        "swift-qwen3.8-27b",
+        "inkling-2-mini",
+        "inkling-2-mini-dflash2"
+      ],
+      "efforts": []
     }
   },
   "rates": {
@@ -177,7 +187,12 @@
         "gpt-6.1-sol",
         "gpt-6-astra",
         "gpt-6-sol",
-        "gpt-6-luna"
+        "gpt-6-luna",
+        "auto",
+        "qwen3.8-27b",
+        "swift-qwen3.8-27b",
+        "inkling-2-mini",
+        "inkling-2-mini-dflash2"
       ],
       "defaultModel": "sonnet",
       "writes": true,

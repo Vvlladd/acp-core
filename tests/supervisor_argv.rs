@@ -173,6 +173,7 @@ impl Fixture {
             }),
             session_id: session,
             effort,
+            task: None,
         };
         let mut plan = match (builder, session.is_some()) {
             (true, false) => ClaudeAdapter.build_fresh(&req),
@@ -1153,6 +1154,7 @@ impl Fixture {
             }),
             session_id: resume.then_some(CODEX_THREAD),
             effort: None,
+            task: None,
         };
         let mut plan = if resume {
             CodexAdapter.build_resume(&req)
@@ -1180,6 +1182,7 @@ impl Fixture {
             sandbox: None,
             session_id: None,
             effort: None,
+            task: None,
         };
         let mut plan = ClaudeAdapter.build_fresh(&req);
         plan.env

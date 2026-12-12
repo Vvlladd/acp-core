@@ -1370,6 +1370,8 @@ fn provider_program(provider: ProviderName) -> &'static str {
     match provider {
         ProviderName::Claude => "claude",
         ProviderName::Codex => "codex",
+        // The local builder runs `acp` itself; what the host must have installed is the launcher.
+        ProviderName::Local => "local-models",
     }
 }
 

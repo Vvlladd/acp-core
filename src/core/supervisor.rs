@@ -219,6 +219,12 @@ pub(crate) fn check_evidence_route(
     provider: ProviderName,
     sandboxed: bool,
 ) -> Result<(), PolicyError> {
+    if provider == ProviderName::Local {
+        return Err(PolicyError::new(
+            PolicyCode::SandboxMissing,
+            "offline evidence cannot be attached to a local builder: it receives only the task's named files; use a confined Claude or Codex builder or remove the attachment",
+        ));
+    }
     if provider == ProviderName::Claude && !sandboxed {
         return Err(PolicyError::new(
             PolicyCode::SandboxMissing,
@@ -268,6 +274,17 @@ fn check_denied_tokens(plan: &SpawnPlan, ctx: &ArgvCtx<'_>) -> Result<(), Policy
 /// set from the flags and the child's cwd, so the shape and the cwd ARE the policy
 /// (`docs/research/2026-08-28-phase2-daemon.md` § 2, items 1-6).
 fn check_sandbox(plan: &SpawnPlan, ctx: &ArgvCtx<'_>) -> Result<(), PolicyError> {
+    // `local` is a builder and nothing else. Its write boundary is the worker's own patch check,
+    // so the plan must be exactly that worker (design-local-workers.md, § What confines).
+    if ctx.provider == ProviderName::Local {
+        if ctx.role != RoleName::Builder || !ctx.sandboxed || ctx.evidence {
+            return Err(PolicyError::new(
+                PolicyCode::SandboxMissing,
+                "the local provider runs only as a builder, without offline evidence",
+            ));
+        }
+        return crate::providers::local::check_plan(plan, ctx.worktree);
+    }
     if ctx.role == RoleName::Lead && ctx.provider == ProviderName::Codex {
         crate::providers::codex::lead::check_plan(plan, ctx.worktree, ctx.state_dir, ctx.lead_run_id)?;
     }
@@ -288,7 +305,7 @@ fn check_sandbox(plan: &SpawnPlan, ctx: &ArgvCtx<'_>) -> Result<(), PolicyError>
                 ProviderName::Codex => check_codex_read_only_shape(plan, ctx),
                 // Claude's ordinary non-writing profile is a tool allowlist, not an independently
                 // verified filesystem write boundary. Do not disclose the attachment to it.
-                ProviderName::Claude => Err(PolicyError::new(
+                ProviderName::Claude | ProviderName::Local => Err(PolicyError::new(
                     PolicyCode::SandboxMissing,
                     "offline evidence cannot be attached to this Claude read-only role: its current provider profile has no verified read-only filesystem route; use a supported confined Codex worker or remove the attachment",
                 )),
@@ -338,6 +355,7 @@ fn check_sandbox(plan: &SpawnPlan, ctx: &ArgvCtx<'_>) -> Result<(), PolicyError>
             .with_detail(serde_json::json!({ "worktree": ctx.worktree })))
         }
         ProviderName::Codex => check_codex_sandbox_shape(plan, ctx),
+        ProviderName::Local => crate::providers::local::check_plan(plan, ctx.worktree),
     }
 }
 

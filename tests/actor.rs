@@ -453,6 +453,7 @@ async fn spawn_hanging_worker(
         sandbox: Some(SandboxSpec { worktree }),
         session_id: None,
         effort: None,
+        task: None,
     };
     let mut plan = ClaudeAdapter.build_fresh(&req);
     plan.env

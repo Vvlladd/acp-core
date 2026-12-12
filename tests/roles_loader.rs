@@ -127,8 +127,12 @@ fn the_embedded_config_loads_and_describes_every_role() {
     assert_eq!(builder.spawn_budget_usd, 2.0);
     assert_eq!(builder.default_model, "sonnet");
     // Rev 26: a role's allowlist spans both providers, so a team can move the builder to codex;
-    // `defaultModel` is what it is spawned with when no team says otherwise.
-    assert_eq!(builder.models, role_models);
+    // `defaultModel` is what it is spawned with when no team says otherwise. Only the builder also
+    // lists the local provider's models (design-local-workers.md).
+    let local = ["auto", "qwen3.8-27b", "swift-qwen3.8-27b", "inkling-2-mini", "inkling-2-mini-dflash2"];
+    assert_eq!(builder.models, role_models.iter().copied().chain(local).collect::<Vec<_>>());
+    assert_eq!(cfg.providers[&ProviderName::Local].models, local);
+    assert!(cfg.providers[&ProviderName::Local].efforts.is_empty());
     assert_eq!(builder.result_schema, SchemaName::BuildResult);
     assert!(
         builder.allowed_delegations.is_empty(),

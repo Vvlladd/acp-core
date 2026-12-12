@@ -343,6 +343,7 @@ mod tests {
             state_dir: state,
             lead_run_id: Some(run),
             schema: ("free-text", &schema),
+            task: None,
             max_turns: 100,
             spawn_budget_usd: 2.0,
             sandbox: None,

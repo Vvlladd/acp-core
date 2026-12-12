@@ -258,7 +258,8 @@ fn main() {
 
     // A debater is selected by argv (`--agent debater`) and steered by
     // `ACP_FAKE_DEBATE_SCENARIO`: `debate_turn` (default), `debate_converge`, `debate_invalid`
-    // (a schema-invalid turn) or `debate_crash` (dies before any output). It never writes a file.
+    // (a schema-invalid turn), `debate_long` (a 2 685-character argument, as Opus returned live)
+    // or `debate_crash` (dies before any output). It never writes a file.
     if argv.windows(2).any(|w| w[0] == "--agent" && w[1] == "debater") {
         let scenario =
             env::var("ACP_FAKE_DEBATE_SCENARIO").unwrap_or_else(|_| "debate_turn".to_string());
@@ -268,6 +269,8 @@ fn main() {
         }
         let turn = if scenario == "debate_invalid" {
             serde_json::json!({"position":"","argument":"too short a position","concessions":[],"converged":false})
+        } else if scenario == "debate_long" {
+            serde_json::json!({"position":"A long turn.","argument":"a".repeat(2_685),"concessions":[],"converged":false})
         } else {
             serde_json::json!({
                 "position": format!("Turn {turn_no}: the other approach is safer."),

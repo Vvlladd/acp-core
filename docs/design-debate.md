@@ -94,6 +94,9 @@ host normally never has to open `resultPath`:
 }
 ```
 
+An `argument` over its cap is the one length error ACP repairs: it is shortened to 2 400
+characters and the original kept as `result.original.json` (PROTOCOL.md, § Long worker summaries).
+
 `converged: true` means the debater no longer disagrees with the host's latest position. The
 host skill stops early on it.
 

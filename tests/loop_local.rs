@@ -126,6 +126,11 @@ fn a_local_proposal_is_verified_reviewed_and_waits_for_a_person() {
         assert_eq!(deliverable.status, AttemptStatus::Succeeded);
         assert!(deliverable.structured_valid);
         actor.stop().await;
+
+        // The history replays with the local agent.
+        let registry = world.reopen();
+        let agent = registry.agent(&out.agent_id).expect("the local builder replays");
+        assert_eq!(agent.provider, ProviderName::Local);
     });
 }
 

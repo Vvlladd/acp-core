@@ -1,7 +1,9 @@
 # Design: a local-model builder and local-first delegation
 
-Status: proposed on 12 December 2026. Not implemented. The
-[open questions](#open-questions-for-the-owner) need the owner's answers before any code changes.
+Status: proposed on 12 December 2026. The owner chose the daemon-side builder (question 1). The
+`local` provider, `acp local-worker`, a fake launcher and fake-only tests are implemented. The
+[changes from this proposal](#changes-made-while-implementing) are listed at the end. No live
+LocalModels run has been made.
 
 ## Goal
 
@@ -68,7 +70,7 @@ One new value in the closed provider list, usable only by the **builder** role.
 | Roles | Only `builder.models` lists them. `team.set`, `delegate{assignment}` and preflight refuse `local` for any other role with the existing `model_not_allowed_for_role` |
 | Efforts | None. A local assignment with an effort is refused with `effort_unsupported` |
 | Program | The resolved `acp` binary itself, with the hidden subcommand `local-worker`. Never a command from `PATH` or from the task |
-| Launcher | Preflight resolves `local-models` once to an absolute path and passes it as `--launcher`. The chokepoint requires a regular executable file outside the repository and every worktree |
+| Launcher | The worker resolves `local-models` on its own `PATH`, the daemon's sanitized one, and refuses a launcher inside the worktree. The chokepoint refuses absolute argv paths outside the state directory and the worktree, so the path is not an argument |
 | Rates | No entry. Spend is recorded as zero, and `agent.created.provider == "local"` is what marks a local attempt, not a missing rate |
 
 ### What `acp local-worker` does
@@ -93,8 +95,9 @@ One new value in the closed provider list, usable only by the **builder** role.
    carries between tools, so `local-models budget task <task.id>` finds every try.
 5. Reads the receipt as untrusted data. It requires the receipt's changed paths to be a subset
    of the task's files, and it refuses a patch that names any other path, an absolute path, `..`,
-   a symlink or a mode change. The patch and its paths sit in `result.patch` and `result.paths`
-   on the daemon route. Their place on the private-server routes is still to be confirmed. It applies the diff with
+   a symlink or a mode change. The patch sits in `result.patch`, where the launcher's own
+   `build_check.py` reads it. The worker takes the paths from the patch's own headers rather than
+   from `result.paths`, and the task's files must already exist as regular files. It applies the diff with
    `git apply --check`, then `git apply`, in the worktree. ACP's existing denylist and
    no-commit checks still run at finalization.
 6. Writes one `build-result` document. `summary` names the launcher's route, job id and
@@ -193,18 +196,23 @@ records the choice. With `local` as a new provider value, nothing else is needed
 
 ## Tests (fake providers only)
 
-- A `fake-local-models` binary in `src/bin`, in the style of `fake-codex`, scripted by
-  `ACP_FAKE_*` variables: route lead, gpu busy, no proposal, a good diff, a diff outside the
-  files, `..`, a symlink and a mode change.
+- `src/bin/fake-local-models.rs`, configured by a `.acp-fake-local.json` file found above the
+  worktree, so parallel tests never share settings: a good diff, busy GPU, unknown status
+  version, route `lead`, route error, no patch, a failed receipt, a diff outside the files and a
+  mode change.
+- `tests/local_worker.rs` runs `acp local-worker` with a cleared environment and a `PATH` that
+  cannot reach `~/.local/bin`: the applied diff and the brief it sent (numbered acceptance, no
+  `check`, `--task-id`), each decline and refusal with the file left untouched, a missing
+  launcher, and a resume that keeps its session id and quotes the follow-up.
 - `tests/loop_local.rs`: a local builder's diff reaches the worktree, then the fake verifier and
-  reviewer run, and the gate is pending. Each typed failure has its strike and block behavior,
-  including a busy status that declines without starting the launcher.
-  A repair resumes with the same session id and `task.id`. A missing session line is `no_session`.
-  The argv shape, including `--launcher`, is asserted at the chokepoint.
-- `tests/team.rs`: `local` is refused for every role except the builder, and an effort on a local
-  assignment is refused.
-- History replay with a `local` agent. An older-build fixture refuses it.
-- Plugin: the helper's choice, report and fallback, with a fake `local-models` and a fake `acp`.
+  reviewer run and the integration gate waits. A declined brief blocks the run with one
+  `spawn_failed` attempt and no replacement. An effort or a non-local model is refused. The
+  history reopens with the `local` agent.
+- Unit tests: the chokepoint takes only the exact fresh and resume argv, patch confinement, hunk
+  counting and the brief.
+- `tests/team.rs`: `local` is refused for the reviewer and the lead, and with an effort.
+- Not covered: a loop-level repair through the verifier, a missing session line in the loop, and
+  an older build refusing the history. That last needs an older binary.
 
 No test starts a model. A live check needs the person's explicit go-ahead and a free GPU.
 
@@ -213,7 +221,7 @@ No test starts a model. A live check needs the person's explicit go-ahead and a 
 These are for that framework's maintainers. This design does not edit that repository.
 
 1. Accept `--client acp` so the ledger attributes ACP jobs separately from Claude Code and Codex.
-   Until then the worker passes the host lead's own client name.
+   The launcher accepts only `codex` and `claude` today, so the worker passes no `--client`.
 2. Add a `receipt_version` to `run` receipts, so ACP can refuse a shape it does not know.
 3. Confirm that `--workspace` pointing at a Git worktree resolves the named files against that
    worktree and not the main checkout.
@@ -237,3 +245,13 @@ These are for that framework's maintainers. This design does not edit that repos
    verifier already runs the checks inside a sandbox.
 4. **Should local-first be on for QRSPI task slices as well as single delegations?**
    Recommended: yes, for slices that name one or two supported files. QRSPI keeps its own gates.
+
+## Changes made while implementing
+
+- There is no `--launcher` argument. The chokepoint refuses absolute argv paths outside the
+  state directory and the worktree, so the worker resolves `local-models` on its own `PATH`.
+- The patch field is `result.patch`, confirmed in the launcher's code.
+- `team.roles`, the setup catalog that the Mac app and the plugin read, leaves out `local` and
+  its models, as it does for the debater. A host chooses `local` per run.
+- Offline evidence is refused for a local builder.
+- The worker passes no `--client`, because the launcher accepts only `codex` and `claude`.

@@ -294,6 +294,50 @@ instead of the delegate reply. The CLI accepts 0–3 600 and repeats the bounded
 The read appends nothing and holds no actor state while it waits. `get_status`, `await_result`
 and the event stream are unchanged.
 
+## Local builder
+
+A run's builder can be a model from the LocalModels framework on this Mac. Choose it per run
+with an assignment: `acp delegate --role builder --provider local --model auto`, or a
+`delegate{assignment: {"provider": "local", "model": "auto"}}` on the socket or MCP tool. `auto`
+lets the launcher pick. The other catalog ids (`qwen3.8-27b`, `swift-qwen3.8-27b`,
+`inkling-2-mini`, `inkling-2-mini-dflash2`) are sent to it as the brief's `model`. `local` serves
+the builder only and takes no effort. Any other role, or an effort, is refused as `team_invalid`.
+The setup catalog that `team.roles` returns leaves `local` out, so existing team editors see
+the same two providers.
+
+A local attempt runs this daemon's own executable as `acp local-worker`. The model never runs
+in the worktree and executes nothing:
+
+1. The worker prints its session line, then reads `local-models status`. A status `version`
+   other than 1 declines the task. A busy GPU or proposal lock blocks it instead.
+2. It needs one or two named `.py`, `.rs` or `.swift` files that exist in the worktree, and at
+   least one acceptance criterion.
+3. `local-models route` must not hand the brief back to the lead. It loads no model, but it
+   starts or reuses the launcher's workspace daemon, which keeps its state outside the worktree.
+4. `local-models run --workspace <worktree> --task-id <task id>` gets one proposal. The brief
+   carries the task as the prompt, numbered acceptance and the chosen model. It never carries
+   the launcher's `check` command, because the launcher runs that with the person's rights and
+   no sandbox. The verifier runs the project's checks instead.
+5. The worker refuses a patch that names any file outside the task, or that creates, deletes,
+   renames, copies, changes the mode of or carries a binary file. It then applies the patch with
+   `git apply --check` and `git apply`. Finalization, the denylist and the no-commit rules apply
+   as to any builder.
+
+| Outcome | Attempt | Run |
+|---|---|---|
+| Applied | `succeeded`, with a `build-result` naming the files and the launcher's job id | Verify, review and the integration gate, as for any builder |
+| Declined: unsupported task, route `lead`, launcher missing, unknown status version | `spawn_failed`, `provider_model_unavailable` | Blocked without a strike or a replacement |
+| GPU or proposal lock busy | `spawn_failed`, `provider_usage_limit` | Blocked without a strike or a replacement |
+| No proposal, a refused patch, or `git apply` refusal | `failed`, `provider_error` | Handled as any failed builder attempt |
+
+When the verifier or reviewer sends the builder back, the resumed attempt keeps its session id,
+quotes the findings into the brief as data and passes the same `--task-id`.
+
+A local attempt reports no token usage and costs nothing in the run's spend. `agent.created`
+records provider `local`. Offline evidence is never attached to a local builder. `acp doctor`
+reports whether `local-models` is on `PATH` and that the boundary is the worker's patch check
+rather than a kernel sandbox. See [design-local-workers.md](design-local-workers.md).
+
 ## Debates
 
 `debate.start` (`acp debate start <file.json>`) starts one read-only **debater** worker from a
@@ -370,6 +414,10 @@ A run started with a per-run worker choice records `execution.assignmentOverride
 that field refuse such a state directory as incompatible history, so once a run has used
 `delegate{assignment}` there, keep using a build that has it. A state directory in which the field
 was never used stays readable by older builds.
+
+A run with a local builder records provider `local` in `run.created` and `agent.created`. Builds
+without it refuse such a state directory as incompatible history, so once a local builder has run
+there, keep using a build that has it. A state directory that never used it stays readable.
 
 A historical `execution.limits` object and string `"unlimited"` attempt limits are not supported
 for execution. Status can identify affected `run.created` and `attempt.started` records, but this

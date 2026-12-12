@@ -34,6 +34,15 @@ writer could write only inside its worktree. Use the executable catalog and Doct
 before provider work. Dated rates are estimates,
 and a model with no rate may have incomplete dollar accounting.
 
+A local builder (`--provider local`) has no kernel sandbox. ACP's own `acp local-worker`
+asks the LocalModels launcher for one proposal and never sends the launcher's `check` command,
+which would run with the person's rights. The worker applies only a patch to the task's named
+`.py`, `.rs` or `.swift` files. It refuses new, deleted, renamed, copied, mode-changed and binary
+files, and runs no worker-supplied command. The launcher and its model run outside the worktree
+with the person's own rights. Its workspace daemon keeps state under `~/.local/state/localmodels`,
+and ACP does not stop that daemon. Doctor says when `local-models` is missing and that this patch
+check is the boundary. See [the local builder](docs/PROTOCOL.md#local-builder).
+
 Swift Review uses a bounded source-only request to its fixed local helper and remains advisory.
 Disabled, unavailable, interrupted or failed checks must stay distinguishable from successful ones.
 Downloaded previews are currently ad hoc signed, not notarized. Preserve quarantine and do not

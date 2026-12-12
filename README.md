@@ -136,7 +136,11 @@ existing run or a daemon-started lead. `acp team preflight --provider … --mode
 choice first. `acp result <run-id> [--wait-sec N]`, or `--wait-sec N` on `acp delegate`, prints
 one JSON object with the run's status, each agent's attempts, the result path and a bounded
 preview, the branch to review and the gates waiting for a person. It reads only and never decides
-a gate. [Worker choice](docs/PROTOCOL.md#one-runs-worker) ·
+a gate. A builder can also be a model from the LocalModels framework on this Mac:
+`--provider local --model auto`. It is the builder only, for one or two existing `.py`, `.rs` or
+`.swift` files. ACP applies only its patch to those files, then verifies and reviews it as usual.
+[Worker choice](docs/PROTOCOL.md#one-runs-worker) ·
+[Local builder](docs/PROTOCOL.md#local-builder) ·
 [Run result](docs/PROTOCOL.md#one-call-run-result)
 
 ```sh

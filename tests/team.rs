@@ -305,16 +305,17 @@ fn every_team_issue_code_is_produced_and_spelled_for_the_wire() {
         "the lead's own key names it in an issue"
     );
 
-    // The fifth code needs a provider that takes *no* effort, which the shipped catalog has.
+    // The fifth code needs a provider that takes *no* effort, which the shipped catalog has: the
+    // local builder.
     let issues = validate_team(
         &cfg(),
         &team_of(json!({
             "version": 1,
             "name": "an effort where there is none",
-            "roles": { "builder": { "provider": "claude", "model": "sonnet", "effort": "high" } }
+            "roles": { "builder": { "provider": "local", "model": "auto", "effort": "high" } }
         })),
     )
-    .expect_err("claude takes no reasoning effort");
+    .expect_err("local takes no reasoning effort");
     assert_eq!(
         issues.iter().map(|i| i.code.as_str()).collect::<Vec<_>>(),
         ["effort_unsupported"]
@@ -583,11 +584,14 @@ fn roles_list_keeps_the_legacy_worker_catalog_and_adds_a_separate_lead() {
             legacy.as_object_mut().unwrap().remove("modelEfforts");
             assert_eq!(keys(&legacy), keys(same), "the `{name}` catalog differs");
             assert_eq!(provider["models"], same["models"], "`{name}` models");
-            assert_eq!(provider["efforts"], json!(["medium"]), "claude takes only `medium`");
             assert_eq!(
-                provider["modelEfforts"],
-                json!({ "fable": [], "sonnet": [], "haiku": [] }),
-                "only opus takes claude's `medium`"
+                provider["efforts"],
+                json!(["low", "medium", "high", "xhigh", "max"]),
+                "claude takes every Claude Code effort level"
+            );
+            assert!(
+                provider.get("modelEfforts").is_none(),
+                "every claude model takes the whole list"
             );
             continue;
         }
@@ -983,8 +987,8 @@ fn an_invalid_team_set_lists_every_issue_and_writes_nothing() {
                         "roles": {
                             // claude has no `gpt-6-astra` …
                             "builder": { "provider": "claude", "model": "gpt-6-astra" },
-                            // … and claude sonnet takes no reasoning effort.
-                            "reviewer": { "provider": "claude", "model": "sonnet", "effort": "high" }
+                            // … and `minimal` is a codex level claude does not take.
+                            "reviewer": { "provider": "claude", "model": "sonnet", "effort": "minimal" }
                         }
                     }
                 }),
@@ -1006,7 +1010,7 @@ fn an_invalid_team_set_lists_every_issue_and_writes_nothing() {
                 .collect::<Vec<_>>(),
             [
                 ("builder", "model_not_in_provider"),
-                ("reviewer", "effort_unsupported")
+                ("reviewer", "effort_not_allowed")
             ]
         );
         for issue in issues {

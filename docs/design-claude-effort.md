@@ -20,11 +20,27 @@ Status: proposal for human review. Nothing here is integrated until a human appr
 The existing loader rule (a narrowing must be a subset of the provider list and name a listed
 model) still applies.
 
+### Revision (2026-12-14): every alias, every Claude Code level
+
+The `opus` + `medium` restriction refused requests the models support. One example was a Fable
+debater at `medium` (`model fable takes no reasoning effort`). The catalog is now
+`providers.claude.efforts = ["low", "medium", "high", "xhigh", "max"]` with no `modelEfforts`, so
+`fable`, `opus`, `sonnet` and `haiku` each take all five levels.
+
+Evidence: Claude Code 2.1.341 `--help` lists exactly those five levels. Claude Code's model
+configuration lists them for Fable models, Opus 5.5, Sonnet 5.5 and Haiku 5.5. It also says an
+unsupported level falls back to the highest supported level at or below it, for an alias that
+resolves to an older model. The catalog stays closed. `minimal` is not a Claude level, and the
+adapter spells only the four aliases. This was not verified by a live provider run.
+
+The validation and argv rules below are unchanged. Only which pairs reach them changed, so
+`opus` + `high` and `sonnet` + `medium` are now accepted.
+
 ## Validation (`src/core/team.rs`)
 
 - If a model's narrowed list is empty, setting an effort returns `effort_unsupported`, the same
-  code a provider with no efforts returns. So `sonnet` + `high` keeps its current code.
-- `opus` + `high` (or any level other than `medium`) returns `effort_not_allowed`.
+  code a provider with no efforts returns (today, `local`).
+- A level outside the model's list (for claude, only `minimal`) returns `effort_not_allowed`.
 - An unknown string still fails to deserialize into the closed `Effort` enum.
 - A team that omits `effort` validates as before and gets byte-identical argv.
 

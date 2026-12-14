@@ -36,13 +36,12 @@
         "haiku"
       ],
       "efforts": [
-        "medium"
-      ],
-      "modelEfforts": {
-        "fable": [],
-        "sonnet": [],
-        "haiku": []
-      }
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
     },
     "codex": {
       "models": [

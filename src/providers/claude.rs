@@ -161,17 +161,28 @@ const DISALLOWED_TOOLS: [&str; 4] = [
     "Bash(git add:*)",
 ];
 
+/// The catalog aliases this adapter spells an effort for (`roles/roles.json` → `providers.claude`).
+const EFFORT_ALIASES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+
 /// The `--effort` value for `model`, or `None` when this adapter does not spell that pair.
 ///
-/// Closed on purpose, and narrower than the CLI: Claude Code 2.1.322 `--help` lists
-/// `low, medium, high, xhigh, max`, but the only pair ACP has adopted is `opus` at `medium`
-/// (`roles/roles.json` narrows every other claude model to no effort). A value the catalog did not
-/// let through is never spelled here, and [`ClaudeAdapter::preflight`] refuses it rather than
-/// letting the session run silently at its default.
+/// Closed on purpose: only the four catalog aliases, and only the levels Claude Code 2.1.341
+/// `--help` lists (`low, medium, high, xhigh, max`), which every current Fable, Opus, Sonnet and
+/// Haiku model accepts. Claude Code falls back to the highest level a model supports at or below
+/// the one set, for an alias that resolves to an older model. `Minimal` is a codex level and a
+/// full model ID is not an alias, so neither is ever spelled here: [`ClaudeAdapter::preflight`]
+/// refuses them rather than letting the session run silently at its default.
 fn effort_token(model: &str, effort: Effort) -> Option<&'static str> {
-    match (model, effort) {
-        ("opus", Effort::Medium) => Some("medium"),
-        _ => None,
+    if !EFFORT_ALIASES.contains(&model) {
+        return None;
+    }
+    match effort {
+        Effort::Low => Some("low"),
+        Effort::Medium => Some("medium"),
+        Effort::High => Some("high"),
+        Effort::Xhigh => Some("xhigh"),
+        Effort::Max => Some("max"),
+        Effort::Minimal => None,
     }
 }
 

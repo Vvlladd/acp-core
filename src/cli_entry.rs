@@ -282,12 +282,14 @@ mod tests {
     #[test]
     fn every_worker_subset_has_the_right_mode_and_explicit_audit_input() {
         for mask in 0..16 {
+            // Every Claude model offers an effort menu; `1` keeps the provider default.
+            let worker = |on: bool| if on { "2\n1" } else { "1" };
             let input = format!(
-                "1\n{}\n{}\n{}\n{}\nHEAD\n2\nmain\n", // Claude lead needs no effort choice
-                if mask & 1 != 0 { 2 } else { 1 },
-                if mask & 2 != 0 { 2 } else { 1 },
-                if mask & 4 != 0 { 2 } else { 1 },
-                if mask & 8 != 0 { 2 } else { 1 }
+                "1\n1\n{}\n{}\n{}\n{}\nHEAD\n2\nmain\n",
+                worker(mask & 1 != 0),
+                worker(mask & 2 != 0),
+                worker(mask & 4 != 0),
+                worker(mask & 8 != 0)
             );
             let mut dialogue = Dialogue {
                 input: io::Cursor::new(input),

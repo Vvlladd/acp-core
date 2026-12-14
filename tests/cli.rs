@@ -3061,7 +3061,7 @@ fn audit_reviewer_preflight_and_submission_preserve_saved_checks_and_team_bytes(
         for bad in [
             Value::Null,
             json!({"provider":"claude","model":"gpt-6.1-terra"}),
-            json!({"provider":"claude","model":"opus","effort":"max"}),
+            json!({"provider":"claude","model":"opus","effort":"minimal"}),
         ] {
             assert_ne!(
                 call(&["team", "preflight"], json!({"reviewer":bad})).code,
@@ -3873,11 +3873,12 @@ fn chosen_worker_refusals() {
         "{}",
         model.stderr
     );
+    // `minimal` is a codex level: claude takes every Claude Code level, but not that one.
     let effort = call(&chosen_task(&[
-        "--provider", "claude", "--model", "sonnet", "--effort", "high",
+        "--provider", "claude", "--model", "sonnet", "--effort", "minimal",
     ]));
     assert_eq!(effort.code, Some(1));
-    assert!(effort.stderr.contains("effort_unsupported"), "{}", effort.stderr);
+    assert!(effort.stderr.contains("effort_not_allowed"), "{}", effort.stderr);
     let status = call(&["status", "--json"]);
     let snapshot: Value = serde_json::from_str(status.stdout.trim()).expect("status JSON");
     assert_eq!(snapshot["runs"], json!([]), "nothing started: {snapshot}");

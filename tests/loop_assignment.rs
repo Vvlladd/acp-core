@@ -423,10 +423,10 @@ fn a_choice_outside_the_catalog_or_the_role_is_refused_before_anything_starts() 
                 choice(ProviderName::Codex, "gpt-6-astra", None),
                 "model_not_allowed_for_role",
             ),
-            // An effort the model does not accept.
+            // An effort the model does not accept (`minimal` is codex's, never claude's).
             (
-                choice(ProviderName::Claude, "sonnet", Some(Effort::High)),
-                "effort_unsupported",
+                choice(ProviderName::Claude, "sonnet", Some(Effort::Minimal)),
+                "effort_not_allowed",
             ),
         ];
         for (index, (asked, issue)) in cases.into_iter().enumerate() {

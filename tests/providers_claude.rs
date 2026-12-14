@@ -599,19 +599,52 @@ fn no_effort_means_no_effort_flag() {
     }
 }
 
+/// Every catalog alias takes every catalog level: exactly `--effort <level>` after `--model`, on
+/// fresh and resume alike, and the catalog and the adapter agree on the set.
+#[test]
+fn every_catalog_claude_model_takes_every_catalog_effort() {
+    let catalog = agent_control_plane::roles::loader::load_roles(None).unwrap();
+    let claude = &catalog.providers[&ProviderName::Claude];
+    assert_eq!(claude.models, ["fable", "opus", "sonnet", "haiku"]);
+    let fixture = Fixture::builder();
+    for model in &claude.models {
+        for &effort in claude.efforts_for(model) {
+            let request = SpawnRequest {
+                model,
+                effort: Some(effort),
+                ..fixture.request()
+            };
+            let fresh = ClaudeAdapter.build_fresh(&request).argv;
+            assert_eq!(&fresh[2..6], ["--model", model.as_str(), "--effort", effort.as_str()]);
+            assert_eq!(fresh.iter().filter(|t| t.as_str() == "--effort").count(), 1);
+            assert!(
+                ClaudeAdapter.preflight(&request).is_none_or(|e| e.code != ErrorCode::SpawnError),
+                "{model} {effort} must not be refused"
+            );
+            let mut resume = ClaudeAdapter
+                .build_resume(&SpawnRequest {
+                    session_id: Some(SESSION_ID),
+                    ..request
+                })
+                .argv;
+            resume.drain(2..4);
+            assert_eq!(resume, fresh, "{model} {effort}: resume repeats the effort");
+        }
+    }
+}
+
 /// Fail closed: a pair outside the adapter's closed set is never spelled into argv, and preflight
 /// refuses the spawn instead of letting it run at the CLI default.
 #[test]
 fn an_unsupported_effort_or_model_is_never_spelled_and_is_refused() {
     let fixture = Fixture::builder();
     for (model, effort) in [
-        ("opus", Effort::High),
-        ("opus", Effort::Max),
         ("opus", Effort::Minimal),
-        ("sonnet", Effort::Medium),
-        ("haiku", Effort::Medium),
-        ("fable", Effort::Medium),
+        ("fable", Effort::Minimal),
+        ("sonnet", Effort::Minimal),
+        ("haiku", Effort::Minimal),
         (OPUS, Effort::Medium),
+        (SONNET, Effort::High),
     ] {
         let request = SpawnRequest {
             model,

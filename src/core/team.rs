@@ -504,8 +504,8 @@ fn check_assignment(
                 ),
             ));
         } else if provider.efforts_for(&assignment.model).is_empty() {
-            // A model the catalog narrows to nothing takes no effort at all (claude `sonnet`),
-            // which is the same answer as a provider that takes none.
+            // A model the catalog narrows to nothing takes no effort at all, which is the same
+            // answer as a provider that takes none.
             issues.push(issue(
                 TeamIssueCode::EffortUnsupported,
                 format!(
@@ -1249,44 +1249,46 @@ mod tests {
     }
 
     #[test]
-    fn an_effort_on_claude_is_rejected() {
+    fn an_effort_on_a_provider_without_efforts_is_rejected() {
         assert_eq!(
             issue_codes(json!({
                 "version": 1, "name": "t",
-                "roles": { "builder": { "provider": "claude", "model": "sonnet", "effort": "high" } }
+                "roles": { "builder": { "provider": "local", "model": "auto", "effort": "high" } }
             })),
             vec![TeamIssueCode::EffortUnsupported]
         );
     }
 
-    /// acp-core #8: claude takes `medium`, for `opus` only — the closed catalog, not the CLI's
-    /// wider `--help` list. Omitting `effort` stays valid for every claude model.
+    /// Every claude model takes every Claude Code level (`low`…`max`), as builder, lead and
+    /// debater alike. `minimal` is codex's and stays refused. Omitting `effort` stays valid.
     #[test]
-    fn claude_effort_is_opus_medium_only() {
+    fn claude_takes_every_effort_on_every_model() {
         let cfg = cfg();
-        let opus_medium = json!({ "provider": "claude", "model": "opus", "effort": "medium" });
-        let team = validate_team(
-            &cfg,
-            &team_json(json!({
-                "version": 1, "name": "t",
-                "lead": opus_medium,
-                "roles": { "builder": opus_medium }
-            })),
-        )
-        .unwrap_or_else(|issues| panic!("{issues:?}"));
-        assert_eq!(team.assignment(RoleName::Builder).and_then(|a| a.effort), Some(Effort::Medium));
-        assert_eq!(team.lead().and_then(|a| a.effort), Some(Effort::Medium));
-        // The lead is checked too: a lead at an unsupported claude effort is refused.
-        assert!(validate_team(
-            &cfg,
-            &team_json(json!({
-                "version": 1, "name": "t",
-                "lead": { "provider": "claude", "model": "sonnet", "effort": "medium" },
-                "roles": {}
-            })),
-        )
-        .is_err());
         for model in ["fable", "opus", "sonnet", "haiku"] {
+            for (effort, expected) in [
+                ("low", Effort::Low),
+                ("medium", Effort::Medium),
+                ("high", Effort::High),
+                ("xhigh", Effort::Xhigh),
+                ("max", Effort::Max),
+            ] {
+                let choice = json!({ "provider": "claude", "model": model, "effort": effort });
+                let team = validate_team(
+                    &cfg,
+                    &team_json(json!({
+                        "version": 1, "name": "t",
+                        "lead": choice,
+                        "roles": { "builder": choice }
+                    })),
+                )
+                .unwrap_or_else(|issues| panic!("{model} {effort}: {issues:?}"));
+                assert_eq!(team.assignment(RoleName::Builder).and_then(|a| a.effort), Some(expected));
+                assert_eq!(team.lead().and_then(|a| a.effort), Some(expected));
+                // The debate opponent goes through the same check (`debate.start`).
+                let opponent: Assignment = serde_json::from_value(choice).expect("assignment");
+                check_debater(&cfg, &opponent)
+                    .unwrap_or_else(|issues| panic!("debater {model} {effort}: {issues:?}"));
+            }
             let plain = json!({ "provider": "claude", "model": model });
             assert!(validate_team(
                 &cfg,
@@ -1295,25 +1297,13 @@ mod tests {
                 })),
             )
             .is_ok(), "{model} without effort stays valid");
-        }
-        for effort in ["minimal", "low", "high", "xhigh", "max"] {
             assert_eq!(
                 issue_codes(json!({
                     "version": 1, "name": "t",
-                    "roles": { "builder": { "provider": "claude", "model": "opus", "effort": effort } }
+                    "roles": { "builder": { "provider": "claude", "model": model, "effort": "minimal" } }
                 })),
                 vec![TeamIssueCode::EffortNotAllowed],
-                "opus {effort}"
-            );
-        }
-        for model in ["sonnet", "haiku"] {
-            assert_eq!(
-                issue_codes(json!({
-                    "version": 1, "name": "t",
-                    "roles": { "builder": { "provider": "claude", "model": model, "effort": "medium" } }
-                })),
-                vec![TeamIssueCode::EffortUnsupported],
-                "{model} medium"
+                "{model} minimal"
             );
         }
         // A level the CLI knows but the closed enum does not (`ultracode`) cannot even decode.
@@ -1602,7 +1592,10 @@ mod tests {
 
         assert_eq!(roles[2]["name"], json!("security"));
         assert_eq!(roles[2]["writes"], json!(false));
-        assert_eq!(value["providers"]["claude"]["efforts"], json!(["medium"]));
+        assert_eq!(
+            value["providers"]["claude"]["efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
         assert_eq!(value["providers"]["claude"]["available"], json!(true));
         assert_eq!(value["providers"]["codex"]["available"], json!(false));
         assert_eq!(
@@ -1696,12 +1689,8 @@ mod tests {
             json!(["low", "medium", "high", "xhigh"])
         );
         assert!(codex["modelEfforts"].get("gpt-6-astra").is_none());
-        // acp-core #8: claude's one effort (`medium`) is narrowed away from every model but opus.
-        assert_eq!(
-            value["providers"]["claude"]["modelEfforts"],
-            json!({ "fable": [], "haiku": [], "sonnet": [] })
-        );
-        assert!(value["providers"]["claude"]["modelEfforts"].get("opus").is_none());
+        // Every claude model takes claude's whole list, so claude sends no `modelEfforts`.
+        assert!(value["providers"]["claude"].get("modelEfforts").is_none());
 
         // The answer decodes back into the type `acp start` reads, per-model lookup included.
         let decoded: RolesListResult = serde_json::from_value(value).expect("decodes");
@@ -1711,7 +1700,8 @@ mod tests {
             [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh]
         );
         assert_eq!(codex.efforts_for("gpt-6-astra").last(), Some(&Effort::Max));
-        assert!(decoded.providers[&ProviderName::Claude].efforts_for("haiku").is_empty());
+        let claude = &decoded.providers[&ProviderName::Claude];
+        assert_eq!(claude.efforts_for("fable"), claude.efforts.as_slice());
     }
 
     #[test]

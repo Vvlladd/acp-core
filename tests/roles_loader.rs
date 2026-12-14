@@ -158,11 +158,14 @@ fn the_embedded_config_loads_and_describes_every_role() {
         .get(&ProviderName::Claude)
         .expect("claude catalog");
     assert!(claude.models.contains(&"sonnet".to_string()));
-    // Claude's effort catalog is closed and minimal: `medium`, for `opus` only.
-    assert_eq!(claude.efforts, [Effort::Medium]);
-    assert_eq!(claude.efforts_for("opus"), [Effort::Medium]);
-    for model in ["fable", "sonnet", "haiku"] {
-        assert!(claude.efforts_for(model).is_empty(), "{model} takes no effort");
+    // Claude's effort catalog is closed to Claude Code's levels, and every model takes them all.
+    assert_eq!(
+        claude.efforts,
+        [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max]
+    );
+    assert!(claude.model_efforts.is_empty(), "no claude model narrows the list");
+    for model in ["fable", "opus", "sonnet", "haiku"] {
+        assert_eq!(claude.efforts_for(model), claude.efforts.as_slice(), "{model}");
     }
     let codex = cfg
         .providers

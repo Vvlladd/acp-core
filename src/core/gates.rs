@@ -359,6 +359,13 @@ fn create_gate_inner(
         return Err(policy::PolicyError::new(policy::PolicyCode::DelegationNotAllowed,
             "planning and audit tasks cannot create an integration gate").into());
     }
+    if g.kind == GateKind::Integrate {
+        if let Some(reason) = verification_block(
+            reg, run, g.payload.diff_path.as_deref(), g.payload.diff_hash.as_deref(),
+        ) {
+            return Err(policy::PolicyError::new(policy::PolicyCode::DelegationNotAllowed, reason).into());
+        }
+    }
     if g.kind == GateKind::ExternalVerification {
         if !allow_external {
             return Err(policy::PolicyError::new(
@@ -546,6 +553,15 @@ fn begin_resolve_inner(
     } else {
         None
     };
+    if let Some(plan) = &plan {
+        if gate.kind == GateKind::Integrate {
+            if let Some(reason) = verification_block(
+                reg, &gate.run_id, plan.target.diff_path.as_deref(), plan.target.diff_hash.as_deref(),
+            ) {
+                return Err(policy::PolicyError::new(policy::PolicyCode::DelegationNotAllowed, reason).into());
+            }
+        }
+    }
     if let Some(decision) = lead {
         match (&plan, gate.kind) {
             (Some(plan), GateKind::Integrate) => check_lead_evidence(reg, &gate, &plan.target, decision)?,
@@ -1368,6 +1384,73 @@ fn read_payload(path: &Path, gate: GateId) -> Result<GatePayload, CoreError> {
     serde_json::from_slice(&bytes).map_err(|e| fail(format!("parse: {e}")))
 }
 
+pub(super) const ENV_BLOCK_PREFIX: &str = "verification is environment-blocked:";
+
+/// A read-only review may have passed even though the same attempt still needs
+/// verification. Check the log both before creating a gate and before resolving
+/// an older one. Only the matching host-evidence path can clear this block.
+///
+/// `target_path` and `target_hash` are supplied by the gate or by the active
+/// frozen diff and must match the frozen evidence exactly.
+pub(crate) fn verification_block(
+    reg: &Registry,
+    run: &RunId,
+    target_path: Option<&std::path::Path>,
+    target_hash: Option<&str>,
+) -> Option<String> {
+    let events = reg.events(run, None, usize::MAX);
+    // A legacy roles file can omit the verifier entirely even though the
+    // teamless step switches default to true. Use the captured assignment.
+    let selected = reg.run(run).is_some_and(|r| match &r.execution {
+        Some(execution) => execution.steps.verify && execution.assignments.contains_key("verifier"),
+        None => r.steps.is_some_and(|s| s.verify),
+    });
+    let Some((builder, hash, path, freeze_seq)) = events.iter().rev().find_map(|e| match &e.payload {
+        EventPayload::DiffFrozen { attempt_id, diff_hash, diff_path, .. } => {
+            Some((*attempt_id, diff_hash, diff_path, e.base.seq))
+        }
+        _ => None,
+    }) else {
+        return selected.then(|| "verification requires a frozen diff".into());
+    };
+    let verifier_created = events.iter().any(|e| {
+        e.base.seq > freeze_seq
+            && matches!(&e.payload, EventPayload::AgentCreated { role: RoleName::Verifier, .. })
+    });
+    let report = events.iter().rev().find_map(|e| match &e.payload {
+        EventPayload::VerifyReport { builder_attempt_id, status, blockers, .. }
+            if *builder_attempt_id == builder => Some((*status, blockers)),
+        _ => None,
+    });
+    if !selected && !verifier_created && report.is_none() {
+        return None;
+    }
+    let Some((status, blockers)) = report else {
+        return Some("verification has not reported for this frozen diff".into());
+    };
+    if target_path != Some(path.as_path()) || target_hash != Some(hash.as_str()) {
+        return Some("gate target differs from the frozen verification input".into());
+    }
+    match status {
+        VerifyStatus::Blocked => {
+            if crate::core::r#loop::security::current_builder_diff(reg, run, builder)
+                && crate::core::r#loop::security::verification_passed(reg, run, builder, hash)
+            {
+                return None;
+            }
+            Some(format!("{ENV_BLOCK_PREFIX} {}", blockers.join("; ")))
+        }
+        VerifyStatus::Pass | VerifyStatus::NothingToRun => {
+            let passed = crate::core::r#loop::security::predecessors_passed_with_steps(
+                reg, run, builder, hash,
+                RunSteps { verify: true, review: false, security: false },
+            );
+            (!passed).then(|| "verification lacks a matching successful attempt".into())
+        }
+        _ => Some("verification has not passed for this frozen diff".into()),
+    }
+}
+
 fn validate_external_verification(
     reg: &Registry,
     run_id: &RunId,
@@ -1393,6 +1476,13 @@ fn validate_external_verification(
     }
     if !matches!(run.status, RunStatus::Blocked | RunStatus::Running) {
         return Err(reject(format!("run is {:?}; external verification is no longer applicable", run.status)));
+    }
+    // A reviewer failure or any other independent stop needs its own resolution.
+    // Accepting host checks here would record an approval that cannot resume the run.
+    if run.status == RunStatus::Blocked
+        && !run.blocked_reason.as_deref().is_some_and(|r| r.starts_with(ENV_BLOCK_PREFIX))
+    {
+        return Err(reject("host evidence cannot clear a separate run block".into()));
     }
     if reg.state().agents.values().filter(|a| a.run_id == *run_id).any(|a| {
         matches!(a.status, AgentStatus::Starting | AgentStatus::Running)

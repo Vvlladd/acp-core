@@ -1187,7 +1187,7 @@ fn directory_metadata_at(
 }
 
 #[cfg(target_os = "macos")]
-fn rename_exclusive_at(
+pub(crate) fn rename_exclusive_at(
     source_parent: BorrowedFd<'_>,
     source_name: &OsStr,
     destination_parent: BorrowedFd<'_>,
@@ -1218,7 +1218,7 @@ fn rename_exclusive_at(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn rename_exclusive_at(
+pub(crate) fn rename_exclusive_at(
     _source_parent: BorrowedFd<'_>,
     _source_name: &OsStr,
     _destination_parent: BorrowedFd<'_>,

@@ -447,14 +447,14 @@ fn git_command(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(answer.stdout).unwrap().trim().to_string()
 }
 
-fn record_candidate(
+fn freeze_candidate(
     actor: &mut Core,
     run: RunId,
     worktree: &Path,
     base: &str,
     diff: &Path,
     stat: &git::DiffStat,
-) -> (GateId, AttemptId) {
+) -> AttemptId {
     let agent_id = AgentId::new_v4();
     let attempt_id = AttemptId::new_v4();
     actor
@@ -526,6 +526,18 @@ fn record_candidate(
             },
         )
         .unwrap();
+    attempt_id
+}
+
+fn record_candidate(
+    actor: &mut Core,
+    run: RunId,
+    worktree: &Path,
+    base: &str,
+    diff: &Path,
+    stat: &git::DiffStat,
+) -> (GateId, AttemptId) {
+    let attempt_id = freeze_candidate(actor, run, worktree, base, diff, stat);
     let gate = create_gate(
         actor,
         run,
@@ -725,8 +737,11 @@ async fn only_exact_human_accepted_host_evidence_satisfies_a_blocked_verifier() 
         diff_hash: hash.clone(),
         ..git::DiffStat::default()
     };
-    let (_, builder) =
-        record_candidate(&mut actor, run, repo.path(), &"a".repeat(40), &diff, &stat);
+    let builder = freeze_candidate(&mut actor, run, repo.path(), &"a".repeat(40), &diff, &stat);
+    let gate_blocked = |actor: &Core| {
+        gates::verification_block(&actor.registry, &run, Some(&diff), Some(&hash)).is_some()
+    };
+    assert!(gate_blocked(&actor), "pending verification must hold the gate");
     let builder_agent = actor.registry.attempt(&builder).unwrap().agent_id;
     let verification_passed = |actor: &Core| {
         crate::core::r#loop::security::verification_passed(&actor.registry, &run, builder, &hash)
@@ -874,12 +889,44 @@ async fn only_exact_human_accepted_host_evidence_satisfies_a_blocked_verifier() 
     let by_human = Actor::Socket {
         client_name: "test-human".into(),
     };
+    assert!(gate_blocked(&actor));
     record_external(&mut actor, "cargo check", by_human.clone());
     assert!(!verification_passed(&actor));
+    assert!(gate_blocked(&actor));
     record_external(&mut actor, "cargo test", Actor::Lead);
     assert!(!verification_passed(&actor));
+    assert!(gate_blocked(&actor));
     record_external(&mut actor, "cargo test", by_human);
     assert!(verification_passed(&actor));
+    assert!(!gate_blocked(&actor));
+
+    // A newer builder attempt supersedes the frozen diff: the accepted
+    // host PASS must be revoked even though the evidence is unchanged
+    // and no new DiffFrozen has been recorded.
+    let superseding_attempt = AttemptId::new_v4();
+    actor
+        .registry
+        .append(
+            &run,
+            EventPayload::AttemptStarted {
+                attempt_id: superseding_attempt,
+                agent_id: builder_agent,
+                attempt_kind: AttemptKind::Fresh,
+                dir: actor.state_dir.clone(),
+                argv: vec![],
+                cwd: repo.path().to_path_buf(),
+                pid: 0,
+                pgid: 0,
+                start_time: String::new(),
+                pre_sha: String::new(),
+                timeout_sec: 60,
+                spawn_budget_usd: 0.5,
+            },
+        )
+        .unwrap();
+
+    assert!(verification_passed(&actor), "the previous evidence remains recorded");
+    assert!(gate_blocked(&actor));
 
     verify(&mut actor, VerifyStatus::NothingToRun, vec![], vec![]);
     assert!(!verification_passed(&actor));

@@ -37,7 +37,6 @@ pub mod transcript;
 pub mod r#loop;
 
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1841,18 +1840,9 @@ impl Core {
     ) -> JoinHandle<()> {
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let call = supervisor::spawn_detached(plan, dir.clone());
-            let result = match tokio::time::timeout(git::GIT_OP_TIMEOUT, call).await {
-                Ok(result) => result,
-                Err(_elapsed) => Err(SpawnError::Io {
-                    op: "spawn_detached",
-                    path: dir,
-                    source: io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "the spawn exceeded GIT_OP_TIMEOUT",
-                    ),
-                }),
-            };
+            // The supervisor bounds preparation and the start-time probe separately.
+            // Dropping the whole future after spawn would abandon a live worker.
+            let result = supervisor::spawn_detached(plan, dir).await;
             let _ = tx
                 .send(Command::SpawnReady {
                     attempt,

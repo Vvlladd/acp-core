@@ -2177,6 +2177,13 @@ impl Core {
         }
 
         if verdict.verdict == Verdict::Pass {
+            if let Some(reason) = gates::verification_block(
+                &self.registry, &f.run, Some(&frozen.path), Some(&frozen.hash),
+            ) {
+                self.block_run(&f.run, &reason);
+                self.mark(f, LoopBranch::Review);
+                return;
+            }
             if security && !self.persist_security_verdict(f, &frozen, &verdict) {
                 return;
             }
@@ -4003,23 +4010,16 @@ impl Core {
             return;
         }
 
-        if report.status == VerifyStatus::Blocked {
-            self.block_run(
-                &f.run,
-                &format!(
-                    "verification is environment-blocked: {}",
-                    report.blockers.iter().map(String::as_str).collect::<Vec<_>>().join("; ")
-                ),
-            );
-            self.mark(f, LoopBranch::Verify);
-            return;
-        }
-
-        // `pass` and `nothing-to-run` both proceed: a repo that declares no test command must
-        // never fail verification for it (requirements, edge cases). B3: with review disabled,
-        // a verified diff goes straight to the human gate.
+        // A valid capability block still allows the selected read-only review.
+        // Leave the run active until it finishes, then retain the original block.
         if !self.run_steps(&f.run).review {
-            self.open_integrate_gate(f, &frozen, false);
+            if let Some(reason) = gates::verification_block(
+                &self.registry, &f.run, Some(&frozen.path), Some(&frozen.hash),
+            ) {
+                self.block_run(&f.run, &reason);
+            } else {
+                self.open_integrate_gate(f, &frozen, false);
+            }
             self.mark(f, LoopBranch::Verify);
             return;
         }
@@ -4028,7 +4028,7 @@ impl Core {
             let Some(builder_agent) = builder_agent else {
                 self.block_run(
                     &f.run,
-                    "verification passed but the builder whose diff was frozen is no longer on record",
+                    "the builder whose diff was verified is no longer on record",
                 );
                 self.mark(f, LoopBranch::Verify);
                 return;
@@ -5792,13 +5792,13 @@ impl Core {
             self.block_run(&gate.run_id, "external evidence names a builder attempt no longer on record");
             return;
         };
+        if self.registry.state().gates.values().any(|g| {
+            g.run_id == gate.run_id && g.kind == GateKind::Integrate
+                && matches!(g.status, GateStatus::Pending | GateStatus::Resolving | GateStatus::Approved)
+        }) {
+            return;
+        }
         if !self.run_steps(&gate.run_id).review {
-            if self.registry.state().gates.values().any(|g| {
-                g.run_id == gate.run_id && g.kind == GateKind::Integrate
-                    && matches!(g.status, GateStatus::Pending | GateStatus::Resolving | GateStatus::Approved)
-            }) {
-                return;
-            }
             if !self.resume_external_verification_block(&gate.run_id, gate_id) { return; }
             let verifier_attempt = self.registry.events(&gate.run_id, None, usize::MAX).iter().rev().find_map(|e| match e.payload {
                 EventPayload::VerifyReport { attempt_id, builder_attempt_id, .. }
@@ -5811,13 +5811,24 @@ impl Core {
             return;
         }
         if self.workers_for(&gate.run_id, frozen.attempt, RoleName::Reviewer) != 0 {
+            // Reuse a completed review only after human evidence for the same
+            // attempt and hash. An unfinished or stale review buys no gate.
+            if !security::predecessors_passed(&self.registry, &gate.run_id, frozen.attempt, &frozen.hash)
+                || self.workers_for(&gate.run_id, frozen.attempt, RoleName::Security) != 0
+            {
+                return;
+            }
+            let Some(f) = self.ordinary_review_for_diff(&gate.run_id, &frozen)
+                .and_then(|id| self.finished(&id)) else { return; };
+            if self.resume_external_verification_block(&gate.run_id, gate_id) {
+                self.open_integrate_gate(&f, &frozen, true);
+            }
             return;
         }
+        // Older runs may have stopped before review.
         if !self.resume_external_verification_block(&gate.run_id, gate_id) { return; }
-        if self.workers_for(&gate.run_id, frozen.attempt, RoleName::Reviewer) == 0 {
-            if let Err(err) = self.start_reviewer(&gate.run_id, builder, &frozen) {
-                self.block_run(&gate.run_id, &format!("the reviewer could not be started: {}", err.reason));
-            }
+        if let Err(err) = self.start_reviewer(&gate.run_id, builder, &frozen) {
+            self.block_run(&gate.run_id, &format!("the reviewer could not be started: {}", err.reason));
         }
     }
 
@@ -5835,7 +5846,7 @@ impl Core {
             EventPayload::RunStatus_ { status: RunStatus::Blocked, reason } => Some((e.base.seq, reason.as_deref())),
             _ => None,
         }) else { return false; };
-        if status_seq > gate_seq || !reason.is_some_and(|r| r.starts_with("verification is environment-blocked:")) {
+        if status_seq > gate_seq || !reason.is_some_and(|r| r.starts_with(gates::ENV_BLOCK_PREFIX)) {
             return false;
         }
         self.emit(run, EventPayload::RunStatus_ { status: RunStatus::Running, reason: None });
@@ -5951,11 +5962,18 @@ impl Core {
 /// Cross-field rules JSON Schema cannot express. A blocked report names bounded capability
 /// reasons and no code failures; every other outcome has no blockers, and only `fail` has failures.
 pub(crate) fn valid_verify_report_shape(report: &VerifyReport) -> bool {
+    let all_nonblank = |v: &[String]| !v.is_empty() && v.iter().all(|s| !s.trim().is_empty());
     match report.status {
         VerifyStatus::Blocked => {
-            !report.commands.is_empty() && !report.blockers.is_empty() && report.failures.is_empty()
+            all_nonblank(&report.commands)
+                && report.failures.is_empty()
+                && all_nonblank(&report.blockers)
         }
-        VerifyStatus::Fail => report.blockers.is_empty(),
+        VerifyStatus::Fail => {
+            all_nonblank(&report.commands)
+                && report.blockers.is_empty()
+                && all_nonblank(&report.failures)
+        }
         VerifyStatus::Pass | VerifyStatus::NothingToRun | VerifyStatus::NativePermissionRequired => {
             report.blockers.is_empty() && report.failures.is_empty()
         }

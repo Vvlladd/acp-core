@@ -273,7 +273,7 @@ fn nothing_to_run_proceeds_to_review_and_the_gate_says_so() {
 }
 
 #[test]
-fn environment_blocked_is_recorded_without_retry_repair_or_strike() {
+fn environment_blocked_still_reviews_once_without_a_gate_repair_or_strike() {
     check_blocked_verifier(false);
 }
 
@@ -307,23 +307,114 @@ fn check_blocked_verifier(long_summary: bool) {
             assert_eq!(agents_of(&events, RoleName::Builder).len(), 1);
         }
         assert_eq!(agents_of(&events, RoleName::Verifier).len(), 1, "no equivalent retry");
-        assert!(agents_of(&events, RoleName::Reviewer).is_empty());
+        assert_eq!(agents_of(&events, RoleName::Reviewer).len(), 1);
+        let (attempt, hash, path) = events.iter().find_map(|e| match &e.payload {
+            EventPayload::DiffFrozen { attempt_id, diff_hash, diff_path, .. } =>
+                Some((*attempt_id, diff_hash, diff_path)),
+            _ => None,
+        }).unwrap();
+        let verdicts = pick(&events, |e| match e {
+            EventPayload::ReviewVerdict { builder_attempt_id, diff_hash, verdict, .. } =>
+                Some((*builder_attempt_id, diff_hash.clone(), *verdict)),
+            _ => None,
+        });
+        assert_eq!(verdicts, vec![(attempt, Some(hash.clone()), agent_control_plane::core::types::Verdict::Pass)]);
         assert!(strike_reasons(&events).is_empty(), "environment blockers are not builder strikes");
         assert!(gate_summaries(&events, GateKind::Integrate).is_empty());
+        use agent_control_plane::core::{gates::{GatePayload, NewGate}, types::Origin, GateRequest};
+        let manual = handle.request_gate(GateRequest {
+            run_id: run,
+            gate: NewGate {
+                kind: GateKind::Integrate,
+                summary: "Review alone should not unblock integration".into(),
+                requested_by: Origin::ControlPlane,
+                payload: GatePayload {
+                    diff_hash: Some(hash.clone()), diff_path: Some(path.clone()), ..Default::default()
+                },
+            },
+        }).await;
+        assert!(manual.is_err(), "manual integration cannot skip blocked verification");
+        assert!(gate_summaries(&world.events(&run), GateKind::Integrate).is_empty());
         quiesce(&handle).await;
         actor.stop().await;
     });
 }
 
-/// Matching host hashes are insufficient if source changed after the reviewed diff was frozen.
 #[test]
-fn external_host_evidence_rejects_changes_before_the_first_host_inventory() {
+fn a_review_failure_repairs_and_rechecks_during_blocked_verification() {
+    use agent_control_plane::core::types::Verdict;
+    common::with_shared_env(|| async {
+        let world = LoopWorld::new(
+            "fail_then_pass",
+            &[("ACP_FAKE_VERIFY_SCENARIO", "verify_blocked")],
+        );
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let handle = actor.handle.clone();
+        let run = handle
+            .delegate(delegate_builder(loop_task("T65-repair")))
+            .await
+            .unwrap()
+            .run_id;
+
+        wait_for_status(
+            &handle,
+            StatusQuery {
+                run_id: Some(run),
+                ..StatusQuery::default()
+            },
+            "blocked verification",
+            |s| s.runs.first().is_some_and(|r| r.status == RunStatus::Blocked),
+        )
+        .await;
+
+        let events = world.events(&run);
+
+        let verdicts = pick(&events, |e| match e {
+            EventPayload::ReviewVerdict { builder_attempt_id, verdict, .. } =>
+                Some((*builder_attempt_id, *verdict)),
+            _ => None,
+        });
+        assert_eq!(verdicts.len(), 2, "expected two review verdicts: {verdicts:?}");
+        assert_ne!(
+            verdicts[0].0, verdicts[1].0,
+            "builder must have been resumed as a new attempt: {verdicts:?}"
+        );
+        assert_eq!(verdicts[0].1, Verdict::Fail, "first review must FAIL");
+        assert_eq!(verdicts[1].1, Verdict::Pass, "second review must PASS");
+
+        assert_eq!(agents_of(&events, RoleName::Builder).len(), 1, "one builder agent");
+        assert_eq!(agents_of(&events, RoleName::Reviewer).len(), 2, "two reviewers");
+        assert_eq!(agents_of(&events, RoleName::Verifier).len(), 2, "two verifiers");
+
+        let reports = verify_reports(&events);
+        assert_eq!(reports.len(), 2, "expected two verify reports: {reports:?}");
+        for (status, _detail, _notes) in &reports {
+            assert_eq!(*status, VerifyStatus::Blocked, "verify must stay blocked");
+        }
+
+        assert_eq!(strike_reasons(&events).len(), 1, "exactly one strike");
+
+        assert!(gate_summaries(&events, GateKind::Integrate).is_empty());
+
+        quiesce(&handle).await;
+        actor.stop().await;
+    });
+}
+
+/// Host evidence cannot bypass source drift or an independent reviewer failure.
+#[test]
+fn external_host_evidence_rejects_source_changes_and_independent_review_blocks() {
     common::with_shared_env(|| async {
         use agent_control_plane::core::types::{Actor, ExternalCommandResult,
             ExternalCommandStatus, ExternalVerificationEvidence};
         use agent_control_plane::workspace::git;
-        for change_source in ["file", "empty_directory", "none"] {
-            let world = LoopWorld::new("pass", &[("ACP_FAKE_VERIFY_SCENARIO", "verify_blocked")]);
+        for change_source in ["file", "empty_directory", "none", "invalid_review"] {
+            let mut env = vec![("ACP_FAKE_VERIFY_SCENARIO", "verify_blocked")];
+            if change_source == "invalid_review" {
+                env.push(("ACP_FAKE_DIFF_HASH", WRONG_VERIFY_HASH));
+            }
+
+            let world = LoopWorld::new("pass", &env);
             let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
             let handle = actor.handle.clone();
             let run = handle.delegate(delegate_builder(loop_task("T65-host-binding")))
@@ -345,6 +436,11 @@ fn external_host_evidence_rejects_changes_before_the_first_host_inventory() {
                 "file" => std::fs::write(worktree.join("changed-after-freeze.txt"),
                     "untested frozen source\n").unwrap(),
                 "empty_directory" => std::fs::create_dir(worktree.join("empty-after-freeze")).unwrap(),
+                "invalid_review" => {
+                    assert_eq!(agents_of(&events, RoleName::Reviewer).len(), 2);
+                    assert_eq!(verify_reports(&events)[0].0, VerifyStatus::Blocked);
+                    assert!(strike_reasons(&events).is_empty());
+                }
                 "none" => {}
                 _ => unreachable!(),
             }
@@ -363,7 +459,7 @@ fn external_host_evidence_rejects_changes_before_the_first_host_inventory() {
             quiesce(&handle).await;
             actor.stop().await;
             if change_source != "none" {
-                assert!(result.is_err(), "source changed after freeze was accepted: {result:?}");
+                assert!(result.is_err(), "unexpected host acceptance for {change_source}: {result:?}");
                 assert!(world.events(&run).iter().all(|event| !matches!(&event.payload,
                     EventPayload::GateResolving { external_verification: Some(_), .. })));
             } else {
@@ -373,24 +469,39 @@ fn external_host_evidence_rejects_changes_before_the_first_host_inventory() {
     });
 }
 
-/// Accepting host evidence is distinct from the integration gate, even with all reviews off.
+/// Accepting host evidence must resume selected checks before opening a single gate.
 #[test]
-fn host_evidence_without_reviews_opens_one_pending_integration_gate_across_restart() {
-    common::with_shared_env(|| async {
+fn host_evidence_resumes_remaining_checks_across_restart() {
+    for reviews in [false, true] {
+        check_evidence_resume(reviews);
+    }
+}
+
+fn check_evidence_resume(reviews: bool) {
+    common::with_shared_env(|| async move {
         use agent_control_plane::core::team::{save_team, Team};
         use agent_control_plane::core::types::{Actor, ExternalCommandResult,
             ExternalCommandStatus, ExternalVerificationEvidence, GateStatus};
         use agent_control_plane::workspace::git;
 
         let world = LoopWorld::new("pass", &[("ACP_FAKE_VERIFY_SCENARIO", "verify_blocked")]);
-        let team: Team = serde_json::from_value(serde_json::json!({
+        let mut config = serde_json::json!({
             "version": 2,
             "name": "host evidence without reviews",
             "roles": {
                 "builder": { "provider": "claude", "model": "haiku" },
                 "verifier": { "provider": "claude", "model": "haiku" }
             }
-        })).unwrap();
+        });
+        if reviews {
+            config["version"] = serde_json::json!(3);
+            config["mode"] = serde_json::json!("build");
+            config["name"] = serde_json::json!("host evidence with reviews");
+            let inspector = serde_json::json!({"provider":"codex","model":"gpt-6-astra"});
+            config["roles"]["reviewer"] = inspector.clone();
+            config["roles"]["security"] = inspector;
+        }
+        let team: Team = serde_json::from_value(config).unwrap();
         save_team(world.state_dir(), &team).unwrap();
         let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
         let handle = actor.handle.clone();
@@ -400,6 +511,9 @@ fn host_evidence_without_reviews_opens_one_pending_integration_gate_across_resta
             "blocked verification", |s| s.runs.first().is_some_and(|r| r.status == RunStatus::Blocked)).await;
         let registry = world.reopen();
         let events = registry.events(&run, None, usize::MAX);
+        assert_eq!(agents_of(&events, RoleName::Reviewer).len(), usize::from(reviews));
+        assert!(agents_of(&events, RoleName::Security).is_empty());
+        assert!(gate_summaries(&events, GateKind::Integrate).is_empty());
         let (attempt, diff_hash) = events.iter().rev().find_map(|e| match &e.payload {
             EventPayload::DiffFrozen { attempt_id, diff_hash, .. } => Some((*attempt_id, diff_hash.clone())),
             _ => None,
@@ -437,9 +551,11 @@ fn host_evidence_without_reviews_opens_one_pending_integration_gate_across_resta
             assert_eq!(gates[0].status, GateStatus::Pending, "evidence cannot approve integration");
             let events = registry.events(&run, None, usize::MAX);
             assert_eq!(gate_summaries(&events, GateKind::Integrate).len(), 1);
-            assert!(gate_summaries(&events, GateKind::Integrate)[0].starts_with("NO reviewer ran"));
-            assert!(agents_of(&events, RoleName::Reviewer).is_empty());
-            assert!(agents_of(&events, RoleName::Security).is_empty());
+            if !reviews {
+                assert!(gate_summaries(&events, GateKind::Integrate)[0].starts_with("NO reviewer ran"));
+            }
+            assert_eq!(agents_of(&events, RoleName::Reviewer).len(), usize::from(reviews));
+            assert_eq!(agents_of(&events, RoleName::Security).len(), usize::from(reviews));
             assert!(strike_reasons(&events).is_empty());
         };
         assert_gate();
@@ -508,7 +624,7 @@ fn pending_host_evidence_after_restart_recaptures_the_checkout_before_approval()
                 let current = world.reopen();
                 assert_eq!(current.run(&run).unwrap().status, RunStatus::Blocked);
                 assert_eq!(current.state().attempts.len(), attempts_before);
-                assert!(agents_of(&current.events(&run, None, usize::MAX), RoleName::Reviewer).is_empty());
+                assert_eq!(agents_of(&current.events(&run, None, usize::MAX), RoleName::Reviewer).len(), 1);
                 let mut fresh = evidence;
                 fresh.expected_run_seq = current.run(&run).unwrap().last_seq;
                 drop(current);
@@ -518,7 +634,7 @@ fn pending_host_evidence_after_restart_recaptures_the_checkout_before_approval()
                 assert!(matches!(accepted.resolution, Some(agent_control_plane::core::GateResolution::Approved { sha: None })));
                 actor.handle.status(StatusQuery { run_id: Some(run), ..StatusQuery::default() }).await.unwrap();
                 let events = world.events(&run);
-                assert_eq!(agents_of(&events, RoleName::Reviewer).len(), 1, "fresh evidence must start the selected reviewer");
+                assert_eq!(agents_of(&events, RoleName::Reviewer).len(), 1, "fresh evidence must reuse the bound review");
                 wait_for_status(&actor.handle, StatusQuery { run_id: Some(run), ..StatusQuery::default() },
                     "integration after replacement host evidence", |s| s.gates.iter().any(|g|
                         g.kind == GateKind::Integrate && g.status == GateStatus::Pending)).await;
@@ -536,7 +652,8 @@ fn pending_host_evidence_after_restart_recaptures_the_checkout_before_approval()
                 assert_eq!(registry.gate(&gate.gate_id).unwrap().status, GateStatus::Pending);
                 assert!(!registry.events(&run, None, usize::MAX).iter().any(|e| matches!(&e.payload,
                     EventPayload::GateResolving { gate_id, .. } if *gate_id == gate.gate_id)));
-                assert!(agents_of(&registry.events(&run, None, usize::MAX), RoleName::Reviewer).is_empty());
+                assert_eq!(agents_of(&registry.events(&run, None, usize::MAX), RoleName::Reviewer).len(), 1);
+                assert!(gate_summaries(&registry.events(&run, None, usize::MAX), GateKind::Integrate).is_empty());
             } else {
                 assert!(matches!(result, Ok(agent_control_plane::core::GateResolution::Approved { sha: None })));
                 assert_eq!(registry.gate(&gate.gate_id).unwrap().status, GateStatus::Approved);
@@ -619,10 +736,12 @@ fn a_restart_across_a_live_verify_step_completes_the_run_exactly_once() {
         // worktree and frozen diff. `configure_fakes` re-points the env file at it.
         let barrier_path = world.state_dir().join("verifier-barrier");
         let barrier_env = barrier_path.display().to_string();
+        let temp_record = world.state_dir().join("verifier-temp.jsonl");
         common::configure_fakes(
             world.repo_root(),
             "pass",
-            &[("ACP_FAKE_WAIT_FILE", &barrier_env)],
+            &[("ACP_FAKE_WAIT_FILE", &barrier_env),
+              ("ACP_FAKE_VERIFY_TEMP", temp_record.to_str().unwrap())],
         );
         let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
         let handle = actor.handle.clone();
@@ -645,11 +764,35 @@ fn a_restart_across_a_live_verify_step_completes_the_run_exactly_once() {
             .any(|id| verifiers.contains(id))
         })
         .await;
+        let recorded: serde_json::Value = serde_json::from_slice(&std::fs::read(temp_record).unwrap()).unwrap();
+        let scratch = std::path::PathBuf::from(recorded["path"].as_str().unwrap());
+        assert!(scratch.join("fixture/compiler-output").exists());
         let pre_stop = world.events(&run);
         assert!(
             verify_reports(&pre_stop).is_empty(),
             "the verifier is provably still holding at the barrier when the daemon dies"
         );
+        use agent_control_plane::core::{gates::{GatePayload, NewGate}, types::Origin, GateRequest};
+        let (diff_hash, diff_path) = pre_stop.iter().find_map(|e| match &e.payload {
+            EventPayload::DiffFrozen { diff_hash, diff_path, .. } =>
+                Some((diff_hash.clone(), diff_path.clone())), _ => None,
+        }).unwrap();
+        let premature = handle.request_gate(GateRequest {
+            run_id: run,
+            gate: NewGate {
+                kind: GateKind::Integrate,
+                summary: "Verification is still running".into(),
+                requested_by: Origin::ControlPlane,
+                payload: GatePayload {
+                    diff_hash: Some(diff_hash.clone()), diff_path: Some(diff_path.clone()), ..Default::default()
+                },
+            },
+        }).await;
+        if premature.is_ok() {
+            std::fs::write(&barrier_path, b"go").unwrap();
+            actor.stop().await;
+            panic!("manual integration was allowed before the verifier reported");
+        }
         // A normal stop leaves the worker running (C3) — exactly the state a real crash leaves.
         actor.stop().await;
 
@@ -674,6 +817,25 @@ fn a_restart_across_a_live_verify_step_completes_the_run_exactly_once() {
             1,
             "the restart re-attached the verifier rather than starting a second one"
         );
+        assert!(!scratch.try_exists().unwrap(), "reattached worker leaked compiler output");
+        for (hash, path) in [
+            ("0".repeat(64), diff_path.clone()),
+            (diff_hash, diff_path.with_extension("other")),
+        ] {
+            let mismatch = handle.request_gate(GateRequest {
+                run_id: run,
+                gate: NewGate {
+                    kind: GateKind::Integrate,
+                    summary: "Mismatched verification input".into(),
+                    requested_by: Origin::ControlPlane,
+                    payload: GatePayload {
+                        diff_hash: Some(hash), diff_path: Some(path), ..Default::default()
+                    },
+                },
+            }).await;
+            assert!(mismatch.is_err(), "a pass for other bytes must not authorize this request");
+        }
+        assert_eq!(gate_summaries(&world.events(&run), GateKind::Integrate).len(), 1);
         assert_eq!(verify_reports(&events).len(), 1);
         assert_eq!(agents_of(&events, RoleName::Reviewer).len(), 1);
 
@@ -784,5 +946,61 @@ fn opted_in_host_evidence_stays_pending_until_separate_human_confirmation() {
             EventPayload::GateResolving { gate_id, .. } if *gate_id == prepared.gate_id)));
         quiesce(&second.handle).await;
         second.stop().await;
+    });
+}
+
+#[test]
+fn verifier_scratch_is_private_per_attempt_and_removed_before_review_or_block() {
+    common::with_shared_env(|| async {
+        for (scenario, attempts) in [("verify_pass", 1), ("verify_crash", 2)] {
+            let records = tempfile::tempdir().unwrap();
+            let file = records.path().join("temp.jsonl");
+            let world = LoopWorld::new("pass", &[
+                ("ACP_FAKE_VERIFY_SCENARIO", scenario),
+                ("ACP_FAKE_VERIFY_TEMP", file.to_str().unwrap()),
+            ]);
+            let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+            let run = actor.handle.delegate(delegate_builder(loop_task("private-temp")))
+                .await.unwrap().run_id;
+            wait_for_log(&world, &run, "review or terminal blocker", |events| {
+                !agents_of(events, RoleName::Reviewer).is_empty() || events.iter().any(|e|
+                    matches!(e.payload, EventPayload::RunStatus_ { status: RunStatus::Blocked, .. }))
+            }).await;
+            let mut paths = std::collections::BTreeSet::new();
+            for line in std::fs::read_to_string(file).unwrap().lines() {
+                let item: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(item["private"], true, "{item}");
+                assert_eq!(item["isolated"], true, "fixture inherited the project repo");
+                let path = std::path::PathBuf::from(item["path"].as_str().unwrap());
+                assert!(!path.try_exists().unwrap(), "scratch survived: {path:?}");
+                assert!(paths.insert(path));
+            }
+            assert_eq!(paths.len(), attempts);
+            quiesce(&actor.handle).await;
+            actor.stop().await;
+        }
+    });
+}
+
+#[test]
+fn failure_without_concrete_evidence_never_starts_a_builder_repair() {
+    common::with_shared_env(|| async {
+        let world = LoopWorld::new("pass", &[
+            ("ACP_FAKE_VERIFY_SCENARIO", "verify_fail"),
+            ("ACP_FAKE_EMPTY_FAILURE", "1"),
+        ]);
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let run = actor.handle.delegate(delegate_builder(loop_task("invalid-failure")))
+            .await.unwrap().run_id;
+        let events = wait_for_log(&world, &run, "block or unexpected strike", |events| {
+            !strike_reasons(events).is_empty() || events.iter().any(|e|
+                matches!(e.payload, EventPayload::RunStatus_ { status: RunStatus::Blocked, .. }))
+        }).await;
+        assert!(strike_reasons(&events).is_empty());
+        assert_eq!(agents_of(&events, RoleName::Verifier).len(), 2);
+        assert!(agents_of(&events, RoleName::Reviewer).is_empty());
+        assert!(gate_summaries(&events, GateKind::Integrate).is_empty());
+        quiesce(&actor.handle).await;
+        actor.stop().await;
     });
 }

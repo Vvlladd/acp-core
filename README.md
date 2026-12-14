@@ -88,6 +88,19 @@ approval workflow. This grant applies to ACP run decisions independently of QRSP
 The public core provides the CLI and daemon contract. The optional browser and Mac interfaces
 are maintained separately. Downloaded previews may predate these capabilities.
 
+### Working away from the Mac
+
+Choose lead approval for a single build or a plan of related tasks. Confirm that run
+once in macOS before leaving if the lead should make eligible local commits. The
+lead can then handle routine decisions and repairs within the authorized scope.
+Without that confirmation, checks can still run and the commit waits. Native access,
+host verification attestations, escalations and publishing remain human decisions.
+
+[Verifier scratch and blocked checks](docs/PROTOCOL.md#blocked-verification-and-human-host-evidence)
+explain how the reviewer can finish while a test environment is blocked. Before
+proposing a push, check that verifier scratch was removed and the reviewed diff
+contains only intended source files.
+
 ### Debate another model
 
 With CLI 0.1.2, `acp debate start <file.json>` starts a read-only

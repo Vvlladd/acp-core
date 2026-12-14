@@ -297,6 +297,24 @@ fn main() {
         .windows(2)
         .any(|w| w[0] == "--agent" && w[1] == "verifier");
     if is_verifier {
+        if let Some(record) = env::var_os("ACP_FAKE_VERIFY_TEMP") {
+            use std::os::unix::fs::PermissionsExt;
+            let root = env::current_dir().unwrap();
+            let temp = env::temp_dir();
+            let private = temp.parent().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&root)
+                && temp.metadata().unwrap().permissions().mode() & 0o777 == 0o700;
+            let mut isolated = false;
+            if private {
+                let fixture = temp.join("fixture");
+                fs::create_dir(&fixture).unwrap();
+                fs::write(fixture.join("compiler-output"), b"scratch").unwrap();
+                let in_repo = |dir| Command::new("git").current_dir(dir)
+                    .args(["rev-parse", "--show-toplevel"]).output().unwrap().status.success();
+                isolated = in_repo(&root) && !in_repo(&fixture);
+            }
+            let mut out = OpenOptions::new().create(true).append(true).open(record).unwrap();
+            writeln!(out, "{}", json!({"private":private, "path":temp, "isolated":isolated})).unwrap();
+        }
         let verify_scenario =
             env::var("ACP_FAKE_VERIFY_SCENARIO").unwrap_or_else(|_| "verify_pass".to_string());
         // `verify_crash` is behavioural: dies before any output, like `no_session` — the loop
@@ -330,6 +348,14 @@ fn main() {
             .iter()
             .map(|line| substitute_diff_hash(line, &hash))
             .collect();
+        if env::var_os("ACP_FAKE_EMPTY_FAILURE").is_some() {
+            let last = lines.last_mut().unwrap();
+            let mut result: Value = serde_json::from_str(last).unwrap();
+            result["structured_output"]["failures"] = json!([]);
+            result["structured_output"]["summary"] = json!("No usable test output.");
+            result["result"] = Value::String(result["structured_output"].to_string());
+            *last = result.to_string();
+        }
         if env::var("ACP_FAKE_LONG_SUMMARY").as_deref() == Ok("verifier") {
             lengthen_summary(&mut lines);
         }

@@ -6,8 +6,8 @@
 //!
 //! Two properties of this half are load-bearing:
 //!
-//! 1. **S5 is compiler-enforced.** [`spawn_detached`] takes a [`CheckedPlan`], whose single field
-//!    is private and whose only constructor is [`assert_safe_argv`]. No caller outside this module
+//! 1. **S5 is compiler-enforced.** [`spawn_detached`] takes a [`CheckedPlan`], whose fields
+//!    are private and whose only constructor is [`assert_safe_argv`]. No caller outside this module
 //!    can build one, so "every spawn was argv-checked" is a fact the type system carries rather
 //!    than a convention a future task could forget (design, § `src/core/supervisor.rs`).
 //! 2. **The child is detached, not owned.** `process_group(0)` puts it in its own process group, so
@@ -19,6 +19,7 @@
 //! provider-shaped in here is read out of the [`SpawnPlan`] an adapter built.
 
 mod summary;
+mod verifier_temp;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -55,7 +56,8 @@ use crate::workspace::git;
 // Constants
 // ---------------------------------------------------------------------------
 
-/// The only environment keys a worker may be handed, beyond the [`ACP_FAKE_PREFIX`] pass-through
+/// The inherited worker keys, beyond the [`ACP_FAKE_PREFIX`] pass-through
+/// and the supervisor-generated Git search ceiling for a verifier
 /// (design, § Worker environment). Exactly what [`crate::providers::base_env`] builds — asserted
 /// here rather than trusted, because the supervisor spawns whatever plan it is given.
 const ENV_ALLOWLIST: [&str; 9] = [
@@ -114,7 +116,7 @@ const PS_BIN: &str = "/bin/ps";
 /// resolved program** (never a name `spawn_detached` would have to look up while sitting in a
 /// worker's worktree), and its `PATH` holds absolute entries only.
 #[derive(Debug)]
-pub struct CheckedPlan(SpawnPlan);
+pub struct CheckedPlan(SpawnPlan, Option<uuid::Uuid>);
 
 impl CheckedPlan {
     /// Read-only access to the plan that passed. Handing out a `&SpawnPlan` cannot forge a
@@ -207,9 +209,26 @@ pub fn assert_safe_argv(
     check_sandbox(&plan, ctx)?;
     check_paths(&plan, ctx)?;
     check_size(&plan)?;
+    let scratch = (ctx.role == RoleName::Verifier).then(uuid::Uuid::new_v4);
+    if let Some(id) = scratch {
+        if resolve(&plan.cwd) != resolve(ctx.worktree) {
+            return Err(PolicyError::new(PolicyCode::SandboxMissing, "verifier cwd differs from worktree"));
+        }
+        let temp = verifier_temp::scratch_path(&resolve(ctx.worktree), id);
+        let temp = temp.to_str().ok_or_else(|| PolicyError::new(
+            PolicyCode::UnsafeEnv, "verifier temporary directory requires a UTF-8 worktree"))?;
+        // A temporary Git fixture must not discover the builder's repository.
+        // Never allow an adapter to pick a different search ceiling.
+        if temp.contains(':') {
+            return Err(PolicyError::new(PolicyCode::UnsafeEnv,
+                "verifier temporary directory cannot be represented as one Git search ceiling"));
+        }
+        plan.env.insert("TMPDIR".into(), temp.to_owned());
+        plan.env.insert("GIT_CEILING_DIRECTORIES".into(), temp.to_owned());
+    }
     check_env(&mut plan, ctx)?;
     plan.file = resolve_program(&plan, ctx)?;
-    Ok(CheckedPlan(plan))
+    Ok(CheckedPlan(plan, scratch))
 }
 
 /// Admission guard used before provider preflight: an attachment must not be disclosed to a
@@ -575,7 +594,10 @@ fn check_size(plan: &SpawnPlan) -> Result<(), PolicyError> {
 /// that has to happen before the program can be resolved.
 fn check_env(plan: &mut SpawnPlan, ctx: &ArgvCtx<'_>) -> Result<(), PolicyError> {
     for key in plan.env.keys() {
-        if !ENV_ALLOWLIST.contains(&key.as_str()) && !key.starts_with(ACP_FAKE_PREFIX) {
+        let verifier_ceiling = ctx.role == RoleName::Verifier
+            && key == "GIT_CEILING_DIRECTORIES"
+            && plan.env.get(key) == plan.env.get("TMPDIR");
+        if !verifier_ceiling && !ENV_ALLOWLIST.contains(&key.as_str()) && !key.starts_with(ACP_FAKE_PREFIX) {
             return Err(PolicyError::new(
                 PolicyCode::UnsafeEnv,
                 format!(
@@ -849,28 +871,38 @@ pub enum SpawnError {
 /// child is already reaped before its pid can be read.
 pub async fn spawn_detached(p: CheckedPlan, dir: PathBuf) -> Result<SpawnedProc, SpawnError> {
     let plan = p.0;
-    check_required_version(&plan).await?;
+    let (stdout, stderr) = tokio::time::timeout(git::GIT_OP_TIMEOUT, async {
+        check_required_version(&plan).await?;
 
-    create_dir("create attempt dir", &dir).await?;
-    let argv_json = serde_json::to_vec_pretty(&plan.argv).unwrap_or_else(|_| b"[]".to_vec());
-    write_file("write argv.json", &dir.join(ARGV_FILE), &argv_json).await?;
-    if let Some(prompt) = prompt_token(&plan.argv) {
-        write_file(
-            "write prompt.txt",
-            &dir.join(PROMPT_FILE),
-            prompt.as_bytes(),
-        )
-        .await?;
-    }
-    for (path, body) in &plan.write_files {
-        if let Some(parent) = path.parent() {
-            create_dir("create input dir", parent).await?;
+        create_dir("create attempt dir", &dir).await?;
+        let argv_json = serde_json::to_vec_pretty(&plan.argv).unwrap_or_else(|_| b"[]".to_vec());
+        write_file("write argv.json", &dir.join(ARGV_FILE), &argv_json).await?;
+        if let Some(prompt) = prompt_token(&plan.argv) {
+            write_file(
+                "write prompt.txt",
+                &dir.join(PROMPT_FILE),
+                prompt.as_bytes(),
+            )
+            .await?;
         }
-        write_file("write plan input", path, body.as_bytes()).await?;
-    }
+        for (path, body) in &plan.write_files {
+            if let Some(parent) = path.parent() {
+                create_dir("create input dir", parent).await?;
+            }
+            write_file("write plan input", path, body.as_bytes()).await?;
+        }
 
-    let stdout = open_append(&dir.join(STDOUT_FILE)).await?;
-    let stderr = open_append(&dir.join(STDERR_FILE)).await?;
+        let stdout = open_append(&dir.join(STDOUT_FILE)).await?;
+        let stderr = open_append(&dir.join(STDERR_FILE)).await?;
+
+        Ok::<_, SpawnError>((stdout, stderr))
+    })
+    .await
+    .map_err(|_| SpawnError::Io {
+        op: "spawn preparation timed out",
+        path: dir.clone(),
+        source: std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"),
+    })??;
 
     let mut command = Command::new(&plan.file);
     command
@@ -889,26 +921,72 @@ pub async fn spawn_detached(p: CheckedPlan, dir: PathBuf) -> Result<SpawnedProc,
         // to processes it no longer owns, so ownership is deliberately not lifetime-scoped.
         .kill_on_drop(false);
 
-    let child = command.spawn().map_err(|source| SpawnError::Exec {
-        program: plan.file.clone(),
-        source,
-    })?;
-    let pid = child
-        .id()
-        .and_then(|pid| i32::try_from(pid).ok())
-        .ok_or_else(|| SpawnError::NoPid {
-            program: plan.file.clone(),
-        })?;
-    let start_time = ps_start_time(pid).await.unwrap_or_default();
-
-    Ok(SpawnedProc {
+    // No directory exists until all other fallible spawn preparation has finished.
+    if let Some(id) = p.1 {
+        let cwd = plan.cwd.clone();
+        let owner = dir.clone();
+        tokio::task::spawn_blocking(move || verifier_temp::create(&cwd, &owner, id))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .map_err(|source| SpawnError::Io {
+                op: "create private verifier temporary directory", path: plan.cwd.clone(), source,
+            })?;
+    }
+    let cleanup_failed_spawn = async |error| {
+        if p.1.is_some() {
+            let cwd = plan.cwd.clone();
+            let owner = dir.clone();
+            if let Err(source) = tokio::task::spawn_blocking(move || verifier_temp::cleanup(&cwd, &owner))
+                .await.map_err(io::Error::other).and_then(|result| result)
+            {
+                return SpawnError::Io {
+                    op: "clean verifier temporary directory",
+                    path: plan.cwd.clone(),
+                    source,
+                };
+            }
+        }
+        error
+    };
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(source) => return Err(cleanup_failed_spawn(SpawnError::Exec {
+            program: plan.file.clone(), source,
+        }).await),
+    };
+    let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) else {
+        // Do not clean scratch beneath an untracked live worker.
+        let error = SpawnError::NoPid { program: plan.file.clone() };
+        if child.id().is_some() && child.kill().await.is_err() {
+            return Err(error);
+        }
+        return Err(cleanup_failed_spawn(error).await);
+    };
+    let process = SpawnedProc {
         pid,
         pgid: pid,
-        start_time,
+        start_time: String::new(),
         argv: plan.argv,
         cwd: plan.cwd,
         child,
-    })
+    };
+    Ok(record_start_time(process, ps_start_time(pid), git::GIT_OP_TIMEOUT).await)
+}
+
+// After spawn the supervisor needs the actual child handle even when ps stalls.
+// Only the probe may time out. A missing start time cannot authorize reattachment.
+async fn record_start_time(
+    mut process: SpawnedProc,
+    probe: impl std::future::Future<Output = Option<String>>,
+    limit: Duration,
+) -> SpawnedProc {
+    process.start_time = tokio::time::timeout(limit, probe)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    process
 }
 
 /// Owns an unreaped process-group leader throughout probe cleanup. No PID from persisted state
@@ -1006,6 +1084,7 @@ fn prompt_token(argv: &[String]) -> Option<&str> {
 /// start time and lets the liveness probe report the exit.
 async fn ps_start_time(pid: i32) -> Option<String> {
     let output = Command::new(PS_BIN)
+        .kill_on_drop(true)
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .env_clear()
         .stdin(Stdio::null())
@@ -2668,6 +2747,10 @@ impl FinalizeFallback {
     /// escalates: the run blocks, no reviewer starts and nobody is struck for what the control
     /// plane could not read — the same treatment a git failure inside `finalize_prepare` gets.
     fn timed_out(self) -> FinalizeReport {
+        self.failed(format!("the finalize helper exceeded GIT_OP_TIMEOUT ({}s)", git::GIT_OP_TIMEOUT.as_secs()))
+    }
+
+    fn failed(self, reason: String) -> FinalizeReport {
         let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         FinalizeReport {
             run: self.run,
@@ -2680,16 +2763,20 @@ impl FinalizeFallback {
                 signal: self.signal,
                 post_sha: None,
                 duration_ms,
-                error: Some(workspace_failure(
-                    "finalizing",
-                    format!(
-                        "the finalize helper exceeded GIT_OP_TIMEOUT ({}s)",
-                        git::GIT_OP_TIMEOUT.as_secs()
-                    ),
-                )),
+                error: Some(workspace_failure("finalizing", reason)),
             }],
         }
     }
+}
+
+/// Reclaim scratch only once the leader and its entire process group are gone.
+fn cleanup_allowed(exit: &ExitInfo, pid: i32, pgid: i32) -> bool {
+    if pid <= 1 || pgid != pid {
+        return false;
+    }
+    // The group can outlive its leader. Neither probe sends a signal.
+    matches!(killpg(Pid::from_raw(pgid), None), Err(Errno::ESRCH))
+        && (exit.owned || matches!(kill(Pid::from_raw(pid), None), Err(Errno::ESRCH)))
 }
 
 /// Everything between "the process ended" and `attempt.finished`, in the design's order (§ Data
@@ -2713,6 +2800,25 @@ async fn finalize_prepare(
     _worktree_guard: Option<OwnedMutexGuard<()>>,
 ) -> FinalizeReport {
     let mut events: Vec<EventPayload> = Vec::new();
+    // Clean after confirmed exit and before exposing any result.
+    if run.ctx.role == RoleName::Verifier {
+        if !cleanup_allowed(&exit, run.pid, run.pgid) {
+            // Workspace failure: preserve scratch + receipt, never signal.
+            return FinalizeFallback::capture(&run, &exit)
+                .failed(format!(
+                    "verifier temporary directory cleanup blocked: exit unconfirmed for verifier process group {}",
+                    run.pid
+                ));
+        }
+        let worktree = run.ctx.worktree.clone();
+        let dir = run.ctx.dir.clone();
+        let result = tokio::task::spawn_blocking(move || verifier_temp::cleanup(&worktree, &dir))
+            .await.map_err(io::Error::other).and_then(|r| r);
+        if let Err(error) = result {
+            return FinalizeFallback::capture(&run, &exit)
+                .failed(format!("verifier temporary directory cleanup failed: {error}"));
+        }
+    }
     // Whatever the process wrote between the last tick and its exit, plus any final line it never
     // terminated with a newline.
     let batch = run.drain_stdout(true).await;
@@ -3744,6 +3850,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timed_out_start_probe_returns_the_live_child_for_supervision() {
+        let child = Command::new("/bin/sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        let pid = i32::try_from(child.id().unwrap()).unwrap();
+        let process = SpawnedProc {
+            child,
+            pid,
+            pgid: pid,
+            start_time: String::new(),
+            argv: vec!["30".into()],
+            cwd: std::env::current_dir().unwrap(),
+        };
+        let mut adopted = record_start_time(
+            process, std::future::pending(), Duration::from_millis(5),
+        ).await;
+        assert!(adopted.start_time.is_empty());
+        assert_eq!(adopted.child.id(), Some(pid as u32));
+        assert!(adopted.child.try_wait().unwrap().is_none());
+        adopted.child.kill().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn version_probes_clean_up_descendants_on_success_overflow_timeout_and_cancellation() {
         use std::os::unix::fs::PermissionsExt;
         for mode in ["success", "overflow", "timeout", "cancel"] {
@@ -3943,6 +4070,61 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         std::mem::forget(rx);
         Supervisor::new(Duration::from_millis(25), Arc::new(PsProbe), tx)
+    }
+
+    #[test]
+    fn verifier_cleanup_requires_the_entire_process_group_to_exit() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut leader = Command::new("/bin/cat").stdin(Stdio::piped())
+            .process_group(0).spawn().expect("spawn leader");
+        let pid = leader.id() as i32;
+        // Second member joins the leader's process group.
+        let mut member = Command::new("/bin/cat").stdin(Stdio::piped())
+            .process_group(pid).spawn().expect("spawn member");
+        // wait() drops the parent's write end, closing stdin, and reaps.
+        let lstatus = leader.wait().expect("leader wait");
+        let owned = cleanup_allowed(&ExitInfo::from_status(&lstatus), pid, pid);
+        let vanished = cleanup_allowed(&ExitInfo::vanished(), pid, pid);
+        assert!(member.wait().unwrap().success());
+        assert!(!owned, "live member must block cleanup");
+        assert!(!vanished, "live group with vanished leader must block cleanup");
+        assert!(cleanup_allowed(&ExitInfo::from_status(&lstatus), pid, pid));
+        assert!(cleanup_allowed(&ExitInfo::vanished(), pid, pid));
+    }
+
+    #[tokio::test]
+    async fn reattached_verifier_with_uncertain_identity_keeps_scratch_and_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunId::new_v4();
+        let attempt = AttemptId::new_v4();
+        let ctx = AttemptContext {
+            run, agent: AgentId::new_v4(), attempt, dir: dir.path().join("attempt"),
+            adapter: Arc::new(crate::providers::claude::ClaudeAdapter), timeout: Duration::from_secs(60),
+            pre_sha: "0".repeat(40), kind: AttemptKind::Fresh, role: RoleName::Verifier,
+            worktree: dir.path().join("repo"), worktree_lock: Arc::new(Mutex::new(())),
+            writes: false, schema: Arc::new(Value::Null), schema_name: SchemaName::FreeText,
+            denylist: Arc::new(globset::GlobSetBuilder::new().build().unwrap()),
+            spawn_budget_usd: 1.0, rate: None, session_id: None,
+        };
+        std::fs::create_dir(&ctx.dir).unwrap();
+        std::fs::create_dir(&ctx.worktree).unwrap();
+        let id = uuid::Uuid::new_v4();
+        verifier_temp::create(&ctx.worktree, &ctx.dir, id).unwrap();
+        let scratch = verifier_temp::scratch_path(&ctx.worktree, id);
+        let receipt = ctx.dir.join("verifier-temp.json");
+        std::fs::write(scratch.join("input"), "still in use").unwrap();
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let mut running = Running::new(ctx, pid, pid, String::new(), None, Instant::now());
+        let exit = running.poll_exit(&PsProbe).await.unwrap();
+        assert!(!exit.owned);
+        let report = finalize_prepare(running, exit, None).await;
+        assert_eq!(std::fs::read_to_string(scratch.join("input")).unwrap(), "still in use");
+        assert!(receipt.is_file());
+        assert_eq!(report.status, AttemptStatus::Escalate);
+        assert!(matches!(report.events.as_slice(),
+            [EventPayload::AttemptFinished { error: Some(err), .. }]
+                if err.code == ErrorCode::WorkspaceError && err.message.contains("exit")));
     }
 
     #[tokio::test]

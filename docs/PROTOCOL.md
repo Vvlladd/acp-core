@@ -430,6 +430,53 @@ build never converts those values into current numeric limits or authorizes exec
 
 ## Blocked verification and human host evidence
 
+Each verifier gets a new mode `0700` temporary directory directly inside its assigned
+checkout. ACP sets `TMPDIR` and limits Git discovery from nested fixtures with
+`GIT_CEILING_DIRECTORIES`. The usual sandbox exclusions still apply. A command that
+hardcodes `/tmp` or requires a shorter socket path can still be blocked. Keep normal
+build output locations when tests depend on them.
+
+ACP stages scratch in the private attempt directory outside the checkout. The
+state directory and checkout must share a macOS volume that supports exclusive
+renames. ACP refuses setup when it cannot stage safely. It records the directory
+ID, device and inode before moving scratch into the checkout without replacing
+an existing entry.
+
+Verifier scratch is supported only on macOS. ACP requires a confirmed exit of
+the leader and its process group before reclaiming scratch. A surviving group
+member or an uncertain exit blocks the run and preserves scratch and its receipt.
+
+ACP moves scratch back into private storage without overwriting any entry.
+It checks the device, inode and directory type there and marks the receipt as
+quarantined before recursive removal. On restart, only a quarantined receipt
+allows ACP to finish cleanup when both paths are absent. If scratch disappears
+earlier, or ACP finds a replacement, symlink or collision, it blocks cleanup and
+preserves the evidence. Inspect these cases before retrying. Keep worktrees,
+run records and unrelated temporary files.
+
+A verifier must list attempted commands and concrete, nonblank evidence for a
+failure or environment block. With both kinds of error, report the code failures,
+leave `blockers` empty and describe any environment limits in the summary.
+An unsupported failure report consumes the existing
+invalid-report retry allowance. It cannot start a builder repair. Workers classify
+the observed cause. ACP checks the structured fields and never infers a result
+by scanning arbitrary test output for keywords.
+
+After a valid environment block, the selected code reviewer can still inspect the
+frozen diff. In a build, a failed code review still sends its findings to the
+builder for repair. Each new diff needs fresh verification and review. A reviewer
+that cannot finish leaves a separate block which host test evidence cannot clear.
+A passing review alone opens no integration gate, including through a manual
+request. For selected verification, gate creation
+and approval require the current frozen artifact path, hash and durable result.
+Only matching human host evidence can resume
+the remaining checks and reuse a passing review on that same attempt and hash.
+Audit mode also collects the selected code review batches, stops before security,
+and retains the blocked status. The reason records an invalid or failed review
+alongside a verifier block. Missing coverage still stops the audit. Reviewers use
+`coverage.skipped` for gaps in their assigned inspection, with up to 32 entries
+of at most 500 characters each. The verifier reports test execution separately.
+
 Verification records `fail` when a command ran and found a code, build or test failure. `blocked`
 means a required command could not run because the worker environment lacked a concrete capability.
 `pass` and `nothing-to-run` retain their existing meanings. `native-permission-required` pauses a

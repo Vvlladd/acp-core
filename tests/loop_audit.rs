@@ -830,3 +830,52 @@ fn impossible_visual_scope_stops_before_any_worker() {
         }
     });
 }
+
+#[test]
+fn blocked_verification_still_collects_the_audit_review_without_clearing_the_block() {
+    check_blocked_audit("pass", None, AuditOutcome::Pass, "Review results cannot clear it");
+}
+
+#[test]
+fn an_invalid_review_is_visible_alongside_blocked_verification() {
+    let overflow = json!({"inspectedImages":[],"skipped":["a".repeat(504)]}).to_string();
+    check_blocked_audit("pass", Some(&overflow), AuditOutcome::Fail, "invalid review");
+}
+
+#[test]
+fn review_findings_stay_visible_alongside_blocked_verification() {
+    check_blocked_audit("fail_then_pass", None, AuditOutcome::Fail, "Code review also failed");
+}
+
+fn check_blocked_audit(scenario: &str, coverage: Option<&str>, expected: AuditOutcome, reason: &str) {
+    common::with_shared_env(|| async {
+        let mut options = vec![("ACP_FAKE_VERIFY_SCENARIO", "verify_blocked")];
+        if let Some(value) = coverage {
+            options.push(("ACP_FAKE_AUDIT_COVERAGE", value));
+        }
+        let world = setup_with_security(true, true, true, &options);
+        common::configure_fakes(world.repo_root(), scenario, &options);
+        std::fs::write(world.repo_root().join("existing.txt"), "changed source\n").unwrap();
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let run = actor.handle.start_audit(loop_task("blocked-audit"), selection(), None)
+            .await.unwrap().run_id;
+        wait_for_log(&world, &run, "audit blocked", |events| events.iter().any(|e| {
+            matches!(e.payload, EventPayload::RunStatus_ { status: RunStatus::Blocked, .. })
+        })).await;
+        let registry = world.reopen();
+        let record = registry.run(&run).unwrap();
+        let checks = &record.audit.as_ref().unwrap().checks;
+        assert_eq!(checks.iter().map(|c| (c.role, c.outcome)).collect::<Vec<_>>(), vec![
+            (RoleName::Verifier, AuditOutcome::Blocked),
+            (RoleName::Reviewer, expected),
+        ]);
+        assert_eq!(checks[1].coverage.is_some(), coverage.is_none());
+        let blocked_reason = record.blocked_reason.as_deref().unwrap_or_default();
+        assert!(blocked_reason.contains("environment-blocked") && blocked_reason.contains(reason),
+            "unexpected blocked reason: {blocked_reason:?}");
+        assert_eq!(record.status, RunStatus::Blocked);
+        assert!(record.gate_ids.is_empty());
+        quiesce(&actor.handle).await;
+        actor.stop().await;
+    });
+}

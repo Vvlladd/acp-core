@@ -103,6 +103,7 @@
     "src/core/security_tests.rs",
     "src/core/supervisor.rs",
     "src/core/supervisor/summary.rs",
+    "src/core/supervisor/verifier_temp.rs",
     "src/core/team.rs",
     "src/core/transcript.rs",
     "src/core/types.rs",

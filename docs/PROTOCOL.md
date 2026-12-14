@@ -115,10 +115,12 @@ Select an available replacement explicitly in saved teams before starting unsupp
 - **Claude** accepts `low`, `medium`, `high`, `xhigh` and `max` on every alias (`fable`, `opus`,
   `sonnet`, `haiku`). These are the levels Claude Code 2.1.341 `--help` lists for
   `--effort <level>`, and Claude Code's model configuration lists them for Fable, Opus 5.5,
-  Sonnet 5.5 and Haiku 5.5. Where an alias resolves to an older model, Claude Code runs the
-  highest level that model supports at or below the one set. `minimal` is a Codex level and
-  stays `effort_not_allowed`. The CLI reference says the flag applies to the current session and
-  does not persist. Because of that, ACP emits the checked pair `--effort <level>` directly after
+  Sonnet 5.5 and Haiku 5.5, the models these aliases resolve to on the Anthropic API. On some
+  cloud providers an alias resolves to an older model instead. Claude Code runs a level that
+  model lacks at the highest level it supports at or below it. Its documentation says models
+  missing from its effort table, such as Haiku 4.5, take no effort, and does not say what
+  `--effort` then does. `minimal` is a Codex level and stays `effort_not_allowed`. The CLI
+  reference says the flag applies to the current session and does not persist. Because of that, ACP emits the checked pair `--effort <level>` directly after
   `--model <alias>` on fresh **and** resume argv. No environment variable (such as
   `CLAUDE_CODE_EFFORT_LEVEL`) or other flag is passed through. The widened catalog was checked
   against the CLI help and documentation, not by a live provider run.

@@ -1089,8 +1089,8 @@ pub type ProviderCatalog = BTreeMap<ProviderName, ProviderSpec>;
 pub struct ProviderSpec {
     /// Wire model ids, e.g. `["gpt-5.5", "gpt-5.3-codex-spark"]`.
     pub models: Vec<String>,
-    /// The reasoning efforts this provider takes; empty for a provider that takes none (claude),
-    /// which is also what makes `effort` on a claude assignment an error rather than a no-op.
+    /// The reasoning efforts this provider takes; empty for a provider that takes none (`local`),
+    /// which is also what makes `effort` on such an assignment an error rather than a no-op.
     pub efforts: Vec<Effort>,
     /// Revision 28: a model's own effort list where it **narrows** `efforts` (`gpt-5.5` takes no
     /// `max`). A model absent from the map takes the whole provider list; the loader refuses an

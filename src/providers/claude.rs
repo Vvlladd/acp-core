@@ -168,8 +168,9 @@ const EFFORT_ALIASES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 ///
 /// Closed on purpose: only the four catalog aliases, and only the levels Claude Code 2.1.341
 /// `--help` lists (`low, medium, high, xhigh, max`), which every current Fable, Opus, Sonnet and
-/// Haiku model accepts. Claude Code falls back to the highest level a model supports at or below
-/// the one set, for an alias that resolves to an older model. `Minimal` is a codex level and a
+/// Haiku model accepts. Where an alias resolves to an older model (some cloud providers), a level
+/// it lacks runs at the highest one it supports at or below it; Claude Code documents no effort
+/// for models outside its effort table, such as Haiku 4.5. `Minimal` is a codex level and a
 /// full model ID is not an alias, so neither is ever spelled here: [`ClaudeAdapter::preflight`]
 /// refuses them rather than letting the session run silently at its default.
 fn effort_token(model: &str, effort: Effort) -> Option<&'static str> {

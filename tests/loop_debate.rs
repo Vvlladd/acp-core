@@ -8,7 +8,7 @@ use std::time::Instant;
 use agent_control_plane::core::{
     handoff::HEAD_LIMIT_BYTES,
     policy::PolicyCode,
-    team::Assignment,
+    team::{Assignment, Effort},
     types::{
         AgentId, AttemptId, EventPayload, HandoffEnvelope, LoopBranch, ProviderName, RoleName,
         RunStatus,
@@ -206,6 +206,25 @@ fn claude_debate_frames_rounds_and_completes_at_the_round_limit() {
         let ended = actor.handle.end_debate(out.run_id).await.unwrap();
         assert_eq!(ended.status, RunStatus::Completed);
         quiesce(&actor.handle).await;
+        actor.stop().await;
+    });
+}
+
+/// A Fable debater at an effort (the request that was once refused as `team_invalid`) starts, and
+/// its turn spends that effort as the checked `--effort` pair after `--model`.
+#[test]
+fn a_fable_debater_takes_an_effort() {
+    common::with_shared_env(|| async {
+        let world = world("debate_turn", &[]);
+        let actor = start_actor(&world, embedded_roles(), ActorOpts::default());
+        let mut req = request(ProviderName::Claude, "fable", Some(1));
+        req.opponent.effort = Some(Effort::Medium);
+        let out = actor.handle.start_debate(req).await.unwrap();
+        let first = await_turn(&actor.handle, out.agent_id, None).await;
+        assert!(first.structured_valid, "{first:#?}");
+        let (argv, _, _) = started(&world.events(&out.run_id)).remove(0);
+        let model = argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(&argv[model..model + 4], ["--model", "fable", "--effort", "medium"]);
         actor.stop().await;
     });
 }
@@ -463,6 +482,15 @@ fn debate_start_refuses_bad_requests_without_recording_a_run() {
             (
                 "unknown model",
                 request(ProviderName::Codex, "gpt-0", None),
+                PolicyCode::TeamInvalid,
+            ),
+            (
+                "an effort claude does not take",
+                {
+                    let mut req = request(ProviderName::Claude, "fable", None);
+                    req.opponent.effort = Some(Effort::Minimal);
+                    req
+                },
                 PolicyCode::TeamInvalid,
             ),
         ];

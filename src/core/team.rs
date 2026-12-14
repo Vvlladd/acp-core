@@ -504,8 +504,8 @@ fn check_assignment(
                 ),
             ));
         } else if provider.efforts_for(&assignment.model).is_empty() {
-            // A model the catalog narrows to nothing takes no effort at all (claude `sonnet`),
-            // which is the same answer as a provider that takes none.
+            // A model the catalog narrows to nothing takes no effort at all, which is the same
+            // answer as a provider that takes none.
             issues.push(issue(
                 TeamIssueCode::EffortUnsupported,
                 format!(

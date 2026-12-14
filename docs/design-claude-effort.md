@@ -28,9 +28,11 @@ debater at `medium` (`model fable takes no reasoning effort`). The catalog is no
 `fable`, `opus`, `sonnet` and `haiku` each take all five levels.
 
 Evidence: Claude Code 2.1.341 `--help` lists exactly those five levels. Claude Code's model
-configuration lists them for Fable models, Opus 5.5, Sonnet 5.5 and Haiku 5.5. It also says an
-unsupported level falls back to the highest supported level at or below it, for an alias that
-resolves to an older model. The catalog stays closed. `minimal` is not a Claude level, and the
+configuration lists them for Fable models, Opus 5.5, Sonnet 5.5 and Haiku 5.5, the models these
+aliases resolve to on the Anthropic API. On some cloud providers an alias resolves to an older
+model. A level that model lacks runs at the highest level it supports at or below it. Models
+missing from that table, such as Haiku 4.5, take no effort, and the documentation does not say
+what `--effort` then does. The catalog stays closed. `minimal` is not a Claude level, and the
 adapter spells only the four aliases. This was not verified by a live provider run.
 
 The validation and argv rules below are unchanged. Only which pairs reach them changed, so

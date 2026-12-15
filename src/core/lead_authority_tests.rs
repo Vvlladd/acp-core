@@ -120,7 +120,7 @@ fn allow(actor: &mut Core, run: RunId, human: &PeerProcess) -> LeadAuthorized {
         .unwrap();
     let proof = crate::ipc::human_confirmation::Proof::for_test(&prompt);
     actor
-        .authorize_lead_run(run, Some(human), Some(proof))
+        .authorize_lead_run(run, Some(human), Some(proof), false)
         .unwrap()
 }
 
@@ -278,7 +278,7 @@ async fn terminal_grants_bind_human_choice_host_process_and_a_private_per_run_cl
     let foreign_gate = create_gate(&mut actor, other, GateKind::Plan, GatePayload::default());
 
     assert!(actor
-        .authorize_lead_run(target, Some(&terminal), None)
+        .authorize_lead_run(target, Some(&terminal), None, false)
         .is_err());
     assert!(actor
         .authorize_human_gate_peer(plan, Some(&terminal))
@@ -288,7 +288,7 @@ async fn terminal_grants_bind_human_choice_host_process_and_a_private_per_run_cl
         .is_err());
     assert!(allow(&mut actor, target, &human).lead_approved);
     assert!(actor
-        .authorize_lead_run(owned_item, Some(&human), None)
+        .authorize_lead_run(owned_item, Some(&human), None, false)
         .is_err());
     assert!(actor
         .authorize_lead_decision(&decision(plan, None), Some(&terminal))
@@ -328,6 +328,42 @@ async fn terminal_grants_bind_human_choice_host_process_and_a_private_per_run_cl
         actor.registry.gate(&escalation).unwrap().status,
         GateStatus::Pending
     );
+}
+
+/// "Full access": the grant needs no macOS proof, is recorded as a full-access grant, and lets
+/// the designated lead decide; it still refuses an ineligible run, and escalations stay human.
+#[tokio::test]
+async fn full_access_grants_without_the_dialog_but_keeps_every_other_check() {
+    let repo = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mut actor = core(repo.path(), state.path());
+    let (_host, terminal, owner) = host();
+    let human = human();
+    let target = seed_run(&mut actor, None, no_checks());
+    let owned_item = seed_run(&mut actor, Some(target), no_checks());
+    let terminal_claim = actor.record_terminal_lead(owner, target).unwrap();
+    let plan = create_gate(&mut actor, owned_item, GateKind::Plan, GatePayload::default());
+    let escalation = create_gate(&mut actor, owned_item, GateKind::Escalate, GatePayload::default());
+
+    // Without full access, no proof is still a refusal.
+    assert!(actor.authorize_lead_run(target, Some(&human), None, false).is_err());
+    // Full access does not make an ineligible run eligible.
+    assert!(actor.authorize_lead_run(owned_item, Some(&human), None, true).is_err());
+
+    assert!(actor.authorize_lead_run(target, Some(&human), None, true).unwrap().lead_approved);
+    let recorded = actor
+        .registry
+        .events(&target, None, usize::MAX)
+        .into_iter()
+        .any(|e| e.payload == EventPayload::RunLeadAuthorized { full_access: true });
+    assert!(recorded, "the grant is recorded as full access");
+    assert_eq!(actor.lead_approval_root(&owned_item), Some(target));
+    actor
+        .authorize_lead_decision(&decision(plan, Some(terminal_claim)), Some(&terminal))
+        .unwrap();
+    assert!(actor
+        .authorize_lead_decision(&decision(escalation, Some(terminal_claim)), Some(&terminal))
+        .is_err());
 }
 
 #[tokio::test]

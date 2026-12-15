@@ -383,7 +383,13 @@ pub enum GateCmd {
         feedback: Option<String>,
     },
     /// Human opt-in for one run and its designated native lead.
-    AuthorizeLead { run_id: RunId },
+    AuthorizeLead {
+        run_id: RunId,
+        /// Full access: grant without the macOS confirmation dialog. Use only when the person
+        /// asked for "full access"; the grant is recorded as such in the run's events.
+        #[arg(long)]
+        full_access: bool,
+    },
     /// Read the live frozen-patch identifiers for an opted-in integration gate.
     LeadEvidence {
         gate_id: GateId,
@@ -2407,8 +2413,10 @@ async fn follow_status(state_dir: &Path, run: Option<RunId>, as_json: bool) -> a
 
 /// Human and designated-lead gate actions, each dispatched to its own authority path.
 async fn resolve_gate(repo: Option<&Path>, cmd: GateCmd) -> anyhow::Result<i32> {
-    if let GateCmd::AuthorizeLead { run_id } = cmd {
-        return call_socket(repo, "run.authorize_lead", json!({"runId": run_id})).await;
+    if let GateCmd::AuthorizeLead { run_id, full_access } = cmd {
+        let mut params = json!({"runId": run_id});
+        if full_access { params["fullAccess"] = json!(true); }
+        return call_socket(repo, "run.authorize_lead", params).await;
     }
     let places = Places::locate(repo).await?;
     if let GateCmd::LeadEvidence { gate_id, run_id } = cmd {

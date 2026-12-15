@@ -79,7 +79,8 @@ codebase decision-memory product are future work, not features of this preview.
 
 A person can authorize a designated Claude Code or Codex lead for an eligible run from the CLI,
 the optional Mac app, or a paired browser client that implements the [socket contract](docs/PROTOCOL.md#lead-approval-for-one-run).
-The daemon asks for confirmation in a macOS system dialog. A lead can then decide plans and
+The daemon asks for confirmation in a macOS system dialog, unless the person asked for
+[full access](docs/PROTOCOL.md#full-access), which skips the dialog. A lead can then decide plans and
 authorize integration after the selected checks pass for the exact frozen builder attempt.
 ACP creates the commit in the task worktree. Merging, pushing, escalations, external verification
 and native access grants require separate human action. Ordinary runs keep their existing human

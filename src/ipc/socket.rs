@@ -781,7 +781,7 @@ impl Connection {
             "evidence.show" => self.evidence_show(parse_params(params)?).await,
             "run.authorize_lead" => {
                 let p: AuthorizeLeadParams = parse_params(params)?;
-                to_value(&self.core.authorize_lead(p.run_id, self.peer_process()).await.map_err(RpcError::from_core)?)
+                to_value(&self.core.authorize_lead(p.run_id, self.peer_process(), p.full_access).await.map_err(RpcError::from_core)?)
             }
             "delegate" => self.delegate(parse_params(params)?).await,
             // B3: socket plan entry — same task bounds as `delegate`, applied per work item.
@@ -1466,7 +1466,12 @@ struct EvidenceShowParams { bundle_id: String }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AuthorizeLeadParams { run_id: RunId }
+struct AuthorizeLeadParams {
+    run_id: RunId,
+    /// The person's "full access" request: skip the macOS dialog for this one run.
+    #[serde(default)]
+    full_access: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

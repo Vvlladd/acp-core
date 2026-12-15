@@ -1662,8 +1662,13 @@ pub enum EventPayload {
         spawn_cap_usd: f64,
         run_budget_usd: f64,
     },
+    /// `full_access` records a grant made on the person's "full access" request without the
+    /// macOS dialog. Omitted when false, so an ordinary grant encodes exactly as before.
     #[serde(rename = "run.lead_authorized")]
-    RunLeadAuthorized,
+    RunLeadAuthorized {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full_access: bool,
+    },
     #[serde(rename = "delivery.updated")]
     HostDeliveryUpdated {
         summary: Box<super::delivery::Summary>,
@@ -1989,7 +1994,7 @@ mod tests {
         match p {
             EventPayload::RunRecovered { .. } => "run.recovered",
             EventPayload::HostDeliveryUpdated { .. } => "delivery.updated",
-            EventPayload::RunLeadAuthorized => "run.lead_authorized",
+            EventPayload::RunLeadAuthorized { .. } => "run.lead_authorized",
             EventPayload::AuditPrepared { .. } => "audit.prepared",
             EventPayload::AuditChecked { .. } => "audit.checked",
             EventPayload::SecurityVerdict { .. } => "security.verdict",
@@ -2310,7 +2315,7 @@ mod tests {
             },
             EventPayload::WorkerMessage { agent_id: agent, attempt_id: attempt, sender: Origin::Lead,
                 followup: false, text: "Build the task".into(), truncated: false },
-            EventPayload::RunLeadAuthorized,
+            EventPayload::RunLeadAuthorized { full_access: false },
             serde_json::from_str(r#"{"kind": "delivery.updated", "summary": {"disposition": "recorded", "deliveredSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "checksPassed": false, "remaining": ["review"], "target": {"repoRoot": "/repo", "runId": "11111111-1111-4111-8111-111111111111", "expectedSeq": 39, "lineageId": null, "builderAttemptId": null, "diffHash": null, "worktree": null}, "draft": null, "evidenceHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "recordedBy": "cli", "closedBy": null}, "evidence": null}"#).unwrap(),
         ]
     }

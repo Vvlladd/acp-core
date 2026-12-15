@@ -309,7 +309,7 @@ pub enum Command {
         reply: Reply<ExternalVerificationOut>,
     },
     CheckHumanDecision { decision: HumanDecision, peer: Option<PeerProcess>, reply: Reply<Option<HumanPrompt>> },
-    AuthorizeLead { run: RunId, peer: Option<PeerProcess>, proof: Option<HumanProof>, reply: Reply<LeadAuthorized> },
+    AuthorizeLead { run: RunId, peer: Option<PeerProcess>, proof: Option<HumanProof>, full_access: bool, reply: Reply<LeadAuthorized> },
     ConfirmedGate { gate: GateId, approve: bool, feedback: Option<String>, by: Actor, proof: HumanProof, reply: Reply<GateResolution> },
     LeadResolve { decision: LeadDecision, peer: Option<PeerProcess>, reply: Reply<GateResolution> },
     SocketDelegate { req: DelegateRequest, peer: Option<PeerProcess>, terminal_lead_requested: bool, assignment: Option<team::Assignment>, reply: Reply<(DelegateOut, Option<uuid::Uuid>)> },
@@ -1070,8 +1070,8 @@ impl Core {
             Command::CheckHumanDecision { decision, peer, reply } => {
                 let _ = reply.send(self.check_human_decision(decision, peer.as_ref()));
             }
-            Command::AuthorizeLead { run, peer, proof, reply } => {
-                let _ = reply.send(self.authorize_lead_run(run, peer.as_ref(), proof));
+            Command::AuthorizeLead { run, peer, proof, full_access, reply } => {
+                let _ = reply.send(self.authorize_lead_run(run, peer.as_ref(), proof, full_access));
             }
             Command::LeadResolve { decision, peer, reply } => {
                 match self.authorize_lead_decision(&decision, peer.as_ref()) {
@@ -2254,10 +2254,16 @@ impl CoreHandle {
         }
     }
 
-    pub(crate) async fn authorize_lead(&self, run: RunId, peer: Option<PeerProcess>) -> Result<LeadAuthorized, CoreError> {
+    /// With `full_access` the macOS dialog is skipped (the person asked for "full access"); the
+    /// run's eligibility is still checked and the grant is recorded as a full-access one.
+    pub(crate) async fn authorize_lead(&self, run: RunId, peer: Option<PeerProcess>, full_access: bool) -> Result<LeadAuthorized, CoreError> {
         let _admission = self.2.request().ok_or(CoreError::Unavailable)?;
-        let proof = self.confirm_human(HumanDecision::AuthorizeLead(run), peer.clone()).await?;
-        self.ask(|reply| Command::AuthorizeLead { run, peer, proof, reply }).await
+        let proof = if full_access {
+            None
+        } else {
+            self.confirm_human(HumanDecision::AuthorizeLead(run), peer.clone()).await?
+        };
+        self.ask(|reply| Command::AuthorizeLead { run, peer, proof, full_access, reply }).await
     }
     pub async fn lead_resolve(&self, decision: LeadDecision, peer: Option<PeerProcess>) -> Result<GateResolution, CoreError> {
         self.ask(|reply| Command::LeadResolve { decision, peer, reply }).await

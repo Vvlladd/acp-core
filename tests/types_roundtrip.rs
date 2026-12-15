@@ -824,7 +824,7 @@ fn payloads() -> Vec<EventPayload> {
         },
         EventPayload::WorkerMessage { agent_id: agent_id(), attempt_id: attempt_id(), sender: Origin::Lead,
             followup: false, text: "Build the task".into(), truncated: false },
-        EventPayload::RunLeadAuthorized,
+        EventPayload::RunLeadAuthorized { full_access: false },
         EventPayload::HostDeliveryUpdated {
             summary: Box::new(delivery::Summary {
                 stale: false,
@@ -1211,4 +1211,22 @@ fn legacy_verify_events_and_stored_reports_remain_replayable() {
     let schema: Value = serde_json::from_str(include_str!("../schemas/verify-report.json")).unwrap();
     assert!(!jsonschema::validator_for(&schema).unwrap().is_valid(&old_report),
         "new worker output still requires explicit blockers");
+}
+
+/// An ordinary lead grant encodes exactly as it did before "full access" existed, so older logs
+/// and readers are unchanged; a full-access grant adds one field.
+#[test]
+fn lead_authorized_encodes_full_access_only_when_set() {
+    use agent_control_plane::core::types::EventPayload;
+    assert_eq!(
+        serde_json::to_value(EventPayload::RunLeadAuthorized { full_access: false }).unwrap(),
+        serde_json::json!({"kind": "run.lead_authorized"})
+    );
+    assert_eq!(
+        serde_json::to_value(EventPayload::RunLeadAuthorized { full_access: true }).unwrap(),
+        serde_json::json!({"kind": "run.lead_authorized", "fullAccess": true})
+    );
+    let old: EventPayload =
+        serde_json::from_value(serde_json::json!({"kind": "run.lead_authorized"})).unwrap();
+    assert_eq!(old, EventPayload::RunLeadAuthorized { full_access: false });
 }

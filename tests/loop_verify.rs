@@ -736,7 +736,7 @@ fn opted_in_host_evidence_stays_pending_until_separate_human_confirmation() {
         first.stop().await;
 
         let mut registry = world.reopen();
-        registry.append(&run, EventPayload::RunLeadAuthorized).unwrap();
+        registry.append(&run, EventPayload::RunLeadAuthorized { full_access: false }).unwrap();
         let events = registry.events(&run, None, usize::MAX);
         let (attempt, diff_hash) = events.iter().rev().find_map(|event| match &event.payload {
             EventPayload::DiffFrozen { attempt_id, diff_hash, .. } => Some((*attempt_id, diff_hash.clone())),

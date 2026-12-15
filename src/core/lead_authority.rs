@@ -420,16 +420,22 @@ impl Core {
         ), "Allow lead decisions").map(Some)
     }
 
+    /// `full_access` is the person's "full access" request: the run must pass every eligibility
+    /// check the dialog would have shown, but no macOS confirmation is required, and the event
+    /// records that it was skipped.
     pub(super) fn authorize_lead_run(
         &mut self,
         run: RunId,
         peer: Option<&PeerProcess>,
         proof: Option<crate::ipc::human_confirmation::Proof>,
+        full_access: bool,
     ) -> Result<LeadAuthorized, CoreError> {
         if let Some(prompt) = self.lead_authorization_prompt(run, peer)? {
-            crate::ipc::human_confirmation::require(proof, &prompt)?;
+            if !full_access {
+                crate::ipc::human_confirmation::require(proof, &prompt)?;
+            }
             self.registry
-                .append(&run, EventPayload::RunLeadAuthorized)?;
+                .append(&run, EventPayload::RunLeadAuthorized { full_access })?;
         }
         Ok(LeadAuthorized {
             run_id: run,

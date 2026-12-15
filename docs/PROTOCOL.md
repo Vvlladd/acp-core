@@ -35,6 +35,21 @@ macOS confirmation is required for new grants. For native clients that start a s
 run. Only the confirmed run and its linked delegated work inherit the grant. An existing
 terminal conversation keeps its own provider and model.
 
+### Full access
+
+When the person asks for "full access", the lead may request the grant without the dialog:
+
+```sh
+acp --repo "$REPO" gate authorize-lead "$RUN_ID" --full-access
+```
+
+This sends `run.authorize_lead` with `fullAccess: true`. The daemon applies every eligibility
+check above, skips only the macOS confirmation, and records the grant as
+`{"kind":"run.lead_authorized","fullAccess":true}`. An ordinary grant still encodes without the
+field. The grant covers the same run and linked delegated work. Escalations and external
+verification remain human decisions. Because the request needs no human response, any local
+process that can reach the socket can make it; use it only on the person's explicit request.
+
 The authenticated spawned lead uses its MCP proxy and `resolve_gate`. A designated terminal
 lead from the same connected host uses `acp gate lead-resolve <gate-id> --claim-file <path>`.
 A plan can be approved or denied with optional feedback. Integration approval requires both

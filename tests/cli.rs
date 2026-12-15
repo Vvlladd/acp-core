@@ -2203,6 +2203,53 @@ fn terminal_claim_files_fail_before_submit_and_keep_private_claims_out_of_stdout
     }
 }
 
+/// `gate authorize-lead --full-access` asks the daemon for the dialog-free grant; without the flag
+/// the request is exactly the ordinary one.
+#[test]
+fn authorize_lead_sends_full_access_only_when_asked() {
+    let state = short_dir();
+    let repo = repo_with_exclude();
+    let socket = state.path().join("acp.sock");
+    let run = "20000000-0000-4000-8000-000000000001";
+    for full_access in [false, true] {
+        let _ = fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut writer, _) = listener.accept().unwrap();
+            writer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0, "no authorize request");
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "hello" => json!({"protocolVersion": 1, "serverVersion": "0.1.0", "pid": 1}),
+                    "run.authorize_lead" => {
+                        let response = json!({"jsonrpc": "2.0", "id": request["id"],
+                            "result": {"runId": run, "leadApproved": true}});
+                        writeln!(writer, "{response}").unwrap();
+                        return request["params"].clone();
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                writeln!(writer, "{response}").unwrap();
+            }
+        });
+        let mut args = vec!["gate", "authorize-lead", run];
+        if full_access { args.push("--full-access"); }
+        let out = acp(state.path(), repo.path(), &args);
+        let params = server.join().unwrap();
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        let expected = if full_access {
+            json!({"runId": run, "fullAccess": true})
+        } else {
+            json!({"runId": run})
+        };
+        assert_eq!(params, expected);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // One daemon per state dir, under contention
 // ---------------------------------------------------------------------------

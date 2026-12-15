@@ -319,7 +319,7 @@ pub fn reduce(s: &mut State, e: &Event) {
             }
         }
         EventPayload::RunRecovered { recovery } => super::recovery::reduce(s, e, recovery),
-        EventPayload::RunLeadAuthorized => {
+        EventPayload::RunLeadAuthorized { .. } => {
             if let Some(execution) = s.runs.get_mut(&e.base.run_id).and_then(|r| r.execution.as_mut()) {
                 execution.lead_approval_run_id = Some(e.base.run_id);
             }
